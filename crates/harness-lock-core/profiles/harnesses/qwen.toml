@@ -1,0 +1,52 @@
+# Harness profile: Qwen Code (QwenLM/qwen-code, an independent development off
+# Google Gemini CLI).
+id = "qwen"
+name = "Qwen Code"
+kind = "cli"
+aliases = ["qwen-code"]
+vendor = "Qwen"
+homepage = "https://github.com/QwenLM/qwen-code"
+support = "basic"
+open-source = true
+local-models = true
+binaries = ["qwen"]
+version = { args = ["--version"] }
+config-root = { env = "QWEN_HOME", default = "~/.qwen" }
+instructions = ["QWEN.md", "AGENTS.md", "{root}/QWEN.md"]
+
+api-keys = [
+  { provider = "openai", env = "OPENAI_API_KEY" },
+  { provider = "anthropic", env = "ANTHROPIC_API_KEY" },
+  { provider = "google", env = "GEMINI_API_KEY" },
+]
+
+[[install]]
+method = "npm"
+package = "@qwen-code/qwen-code"
+
+[files.settings]
+path = "{root}/settings.json"
+format = "json"
+restore = "whole"
+[files.project-settings]
+path = ".qwen/settings.json"
+format = "json"
+restore = "record"
+
+[model]
+default = ["settings#/model.name"]
+# No default-provider: Qwen Code is multi-protocol (OpenAI, Anthropic, Gemini and
+# Qwen APIs, plus Ollama/vLLM), so a locked model is always passed via --model.
+
+[mcp]
+sources = ["settings#/mcpServers", "project-settings#/mcpServers"]
+write = "settings#/mcpServers"
+
+[skills]
+dirs = ["{root}/skills", ".qwen/skills", "~/.agents/skills", ".agents/skills"]
+write = "{root}/skills"
+
+[launch]
+model-flag = "--model"
+prompt = ["-p", "{prompt}"]  # `hlock run`: one prompt, non-interactively
+interactive = ["-i", "{prompt}"]  # `hlock meta run`: a session whose first message is the prompt
