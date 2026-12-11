@@ -108,6 +108,56 @@ def test_run_reports_a_failing_cli(pinned):
     assert r.exit_code == 1 and json.loads(r.output)["exit_code"] == 3
 
 
+def test_run_stream_and_json_are_mutually_exclusive(pinned):
+    r = invoke("run", "--stream", "--json", "hi")
+    assert r.exit_code == 2 and "mutually exclusive" in r.output
+
+
+def test_run_stream_reports_events_as_they_happen(pinned):
+    executable(pinned["bin"] / "claude", "#!/bin/sh\n"
+               'if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi\n'
+               'echo \'{"type":"system","subtype":"init"}\'\n'
+               'echo \'{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}\'\n'
+               'echo "plain progress line"\n')
+    r = invoke("run", "--stream", "summarize README.md")
+    assert r.exit_code == 0, r.output
+    events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    kinds = [e["kind"] for e in events]
+    assert kinds[0] == "start" and kinds[-1] == "done"
+    start, done = events[0], events[-1]
+    assert start["harness"] == "claude-code" and start["argv"][-2:] == ["-p", "summarize README.md"]
+    assert done["success"] is True and done["exit_code"] == 0 and done["latency_s"] >= 0
+    parsed = [e["event"] for e in events if e["kind"] == "event" and "event" in e]
+    assert [p["type"] for p in parsed] == ["system", "assistant"]  # the harness's own JSONL, passed through
+    assert any(e.get("text") == "plain progress line" for e in events if e["kind"] == "event")
+    assert all(k in ("start", "note", "event", "done") for k in kinds)
+
+
+def test_run_stream_raw_passes_the_harness_stdout_through(pinned):
+    executable(pinned["bin"] / "claude", "#!/bin/sh\n"
+               'if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi\n'
+               'echo \'{"type":"result","subtype":"success"}\'\n')
+    env = {**os.environ, "HL_PYTHON": sys.executable}  # a real process: raw mode inherits stdout
+    out = subprocess.run([sys.executable, "-m", "hlock.cli", "run", "--stream", "--stream-format", "raw", "hi"],
+                         capture_output=True, text=True, env=env, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == '{"type":"result","subtype":"success"}\n'  # byte for byte, nothing else
+    markers = [json.loads(line) for line in out.stderr.splitlines() if line.startswith("{")]
+    assert next(m["kind"] for m in markers) == "start" and markers[-1]["kind"] == "done"
+    assert markers[-1]["success"] is True
+
+
+def test_run_stream_reports_a_failing_cli(pinned):
+    executable(pinned["bin"] / "claude", "#!/bin/sh\n"
+               'if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi\n'
+               'echo \'{"type":"result","subtype":"error_during_execution"}\'\nexit 3\n')
+    r = invoke("run", "--stream", "hi")
+    assert r.exit_code == 1
+    events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    done = events[-1]
+    assert done["kind"] == "done" and done["success"] is False and done["exit_code"] == 3
+
+
 def test_launch_refuses_a_version_mismatch(pinned, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_VERSION", "2.2.0")
     r = invoke("launch", "--dry-run")
