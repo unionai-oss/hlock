@@ -3474,7 +3474,7 @@ def _pin_tree(lock: dict) -> Tree:
     return root
 
 
-@main.command()
+@main.command("behavior")
 @click.argument("traces", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
 @click.option("--json", "as_json", is_flag=True, help="Print the behaviors and their average as JSON.")
 def behavior_cmd(traces: tuple[str, ...], as_json: bool) -> None:
