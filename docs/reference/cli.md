@@ -28,6 +28,7 @@ Failures print a one-line error with a hint and exit `1`.
 | [`list`](#list) | List the locks you've pulled |
 | [`rm`](#rm) | Remove pulled locks |
 | [`run`](#run) | Run the locked agent on a prompt |
+| [`behavior`](#behavior) | Read how an agent worked from its trace files |
 | [`evals`](#evals) | Write a starter eval pack from a template, check it, and grade with it |
 | [`decide`](#decide) | Ask a decision model typed questions, and answer harness hooks with one |
 | [`init`](#init) | Write a starter `harness.toml` |
@@ -913,6 +914,50 @@ hlock run PROMPT [--trust] [--no-sandbox] [--json]
 | `--trust` | Approve every executable the lock would run. Without it, an agent CLI starts without what isn't [trusted](../guides/audit.md#executables) here, and a code harness doesn't start |
 | `--json` | Capture the outcome and print it as JSON |
 | `--no-sandbox` | Run without the lock's [sandbox](../guides/sandbox.md) (also `HLOCK_NO_SANDBOX=1`) |
+
+## `behavior`
+
+Read one or more agent **trace files** and report how the agent worked: input and output
+tokens, tool calls, the longest run of tool calls without visible text, subagent launches,
+and two heuristic reads of the last message (asking for approval, stopping early). A metric
+is computed only from what a trace shows; one the trace can't support is unknown, never a
+made-up zero. This is the same reading `resolve` and `tune` put in a lock's
+`[evidence.behavior]` — here it works on traces hlock never ran.
+
+Each `TRACES` file may be:
+
+- **JSONL**, one event per line — what `codex exec --json` or `claude -p --output-format
+  stream-json` writes (blank lines skipped);
+- a **JSON array** of events (pretty-printed is fine);
+- a **`{"events": […]}` object**, as the resolver stores trial traces;
+- a **single event object**.
+
+Events read: hlock's `llm.call` events, Claude Code's stream-json / session events
+(`assistant`, `user`, `result`), Codex's `exec --json` events (`item.completed`,
+`turn.completed`), chat messages (`{"role": "assistant", "content": …, "tool_calls": […]}`),
+and plain events (`{"type": "text"|"tool.call"|"subagent", …}`).
+
+```bash
+hlock behavior TRACE… [--json]
+```
+
+With several traces, the panel adds the average across them — the `[evidence.behavior]`
+shape a resolved lock carries. `--json` prints `{"trials": […one per trace…],
+"aggregate": {…}|null}`: each trial's `input_tokens`, `output_tokens`, `tool_calls`,
+`longest_silent_stretch`, `subagents`, `asks_approval`, `early_stop` (null when the trace
+didn't show it), and the average's `*-per-task` fields and rates.
+
+Exits `0` when every trace read, `1` when one isn't valid JSON (the error names its line),
+and `2` for a missing file.
+
+```console
+$ hlock behavior session.jsonl
+╭─ 📈 behavior ─────────────────────────────────────────────────╮
+│ traces   1  (one trace: no average)                          │
+│ trace 1  500 in  ·  40 out  ·  1 tool calls  ·  silent       │
+│          stretch 1  ·  stops early  (heuristic)              │
+╰──────────────────────────────────────────────────────────────╯
+```
 
 ## `sandbox`
 

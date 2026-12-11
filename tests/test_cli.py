@@ -192,3 +192,47 @@ def test_hoist_global_options_trust_symlink_boundaries():
     assert _hoist_global_options(["launch", "harness.lock", "--trust-symlink"]) == ["launch", "harness.lock", "--trust-symlink"]
     assert _hoist_global_options(["--trust-symlink", "launch", "harness.lock"]) == ["--trust-symlink", "launch", "harness.lock"]
     assert _hoist_global_options(["meta", "launch", "--trust-symlink"]) == ["meta", "launch", "--trust-symlink"]
+
+
+def test_behavior_reads_traces(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("COLUMNS", "120")  # keep the panel on one line per row
+    # JSONL as `codex exec --json` writes
+    codex = tmp_path / "codex.jsonl"
+    codex.write_text("\n".join([
+        json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Fixed it. Shall I continue with the tests?"}}),
+        json.dumps({"type": "turn.completed", "usage": {"input_tokens": 500, "output_tokens": 40}}),
+    ]) + "\n")
+    r = invoke("behavior", str(codex), "--json")
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.output)
+    (trial,) = out["trials"]
+    assert (trial["input_tokens"], trial["output_tokens"], trial["tool_calls"]) == (500, 40, 1)
+    assert trial["early_stop"] is True
+    assert out["aggregate"]["trials"] == 1
+
+    # a second trace averages with the first
+    claude = tmp_path / "claude.jsonl"
+    claude.write_text(json.dumps({"type": "assistant", "message": {
+        "id": "m1", "content": [{"type": "text", "text": "Done."}, {"type": "tool_use", "name": "Edit"}],
+        "usage": {"input_tokens": 1200, "output_tokens": 85}}}) + "\n")
+    r = invoke("behavior", str(codex), str(claude), "--json")
+    assert r.exit_code == 0, r.output
+    out = json.loads(r.output)
+    assert len(out["trials"]) == 2
+    assert out["aggregate"]["input-tokens-per-task"] == 850.0
+    assert out["aggregate"]["early-stop-rate"] == 0.5
+
+    # the table names what each trace showed
+    r = invoke("behavior", str(codex))
+    assert r.exit_code == 0, r.output
+    assert "500 in" in r.output and "stops early" in r.output and "behavior" in r.output
+
+    # errors: a missing file is a usage error, a bad line names its number
+    r = invoke("behavior", str(tmp_path / "nope.jsonl"))
+    assert r.exit_code == 2 and "does not exist" in r.output
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text('{"type": "tool.call"}\nnot json\n')
+    r = invoke("behavior", str(bad))
+    assert r.exit_code == 1 and "line 2" in r.output
