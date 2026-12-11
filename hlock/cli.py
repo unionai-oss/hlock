@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -3478,23 +3479,41 @@ def _pin_tree(lock: dict) -> Tree:
 @click.option("--trust", "trust", is_flag=True, help="Approve every executable the lock would run.")
 @click.option("--json", "as_json", is_flag=True, help="Print the raw outcome as JSON.")
 @click.option("--no-sandbox", "no_sandbox", is_flag=True, help=_NO_SANDBOX_HELP)
-def run(prompt: str, trust: bool, as_json: bool, no_sandbox: bool) -> None:
+@click.option("--stream", is_flag=True,
+              help="Report the run as NDJSON on stdout: one JSON object per line as events happen, "
+                   "instead of one summary at the end. Mutually exclusive with --json.")
+@click.option("--stream-format", default="ndjson", type=click.Choice(["ndjson", "raw"]), show_default=True,
+              help="With --stream: ndjson wraps each harness line as an event; raw passes the harness's "
+                   "stdout through byte for byte, with hlock's markers on stderr.")
+def run(prompt: str, trust: bool, as_json: bool, no_sandbox: bool, stream: bool, stream_format: str) -> None:
     """Run the locked agent on PROMPT.
 
     An agent CLI runs for real, in the locked environment [cmd]hlock launch[/] uses, through
     its own non-interactive mode ([cmd]claude -p[/], [cmd]codex exec[/], [cmd]opencode run[/], …).
+
+    With [cmd]--stream[/], an agent CLI's events are reported as they happen: NDJSON on stdout
+    ([key]start[/], [key]note[/], [key]event[/] per harness line, [key]done[/]) in the default
+    ndjson format, or the harness's stdout byte for byte with markers on stderr in the raw
+    format. The [key]done[/] event carries the summary [cmd]--json[/] would print.
     """
+    if stream and as_json:
+        raise click.UsageError("--stream and --json are mutually exclusive: --stream reports events as they "
+                               "happen, --json prints one summary when the run ends")
     with _friendly_errors():
         lf = Lockfile.load(_l())
         agent = load(_l())
     kind = _harness_kind(lf.harness)
     if kind == "app":
         _app_refusal(lf.harness)
+    if stream and kind != "cli":
+        _fail("--stream applies to agent CLI harnesses",
+              f"this lock's harness ({lf.harness}) is {kind or 'the reference harness'}; run it without --stream "
+              "for its summary output")
     if kind == "custom":
         _run_code_harness(prompt, as_json, trust, no_sandbox)
         return
     if kind == "cli":
-        _run_cli_harness(prompt, as_json, trust, no_sandbox)
+        _run_cli_harness(prompt, as_json, trust, no_sandbox, stream, stream_format)
         return
     with _working("Running the locked agent…"):
         raw = agent.run(prompt)
@@ -3526,7 +3545,8 @@ def _harness_kind(name: str) -> str | None:
         return None
 
 
-def _run_cli_harness(prompt: str, as_json: bool, trust: bool = False, no_sandbox: bool = False) -> None:
+def _run_cli_harness(prompt: str, as_json: bool, trust: bool = False, no_sandbox: bool = False,
+                     stream: bool = False, stream_format: str = "ndjson") -> None:
     proxy = _sandbox_proxy(_l(), no_sandbox)
     with _working("Preparing the locked environment…"):
         prep = json.loads(launch_prepare(_l(), prompt=prompt, manifest=_m(), trust=trust, no_sandbox=no_sandbox,
@@ -3534,6 +3554,9 @@ def _run_cli_harness(prompt: str, as_json: bool, trust: bool = False, no_sandbox
     secret_env = prep.pop("secret_env", {})  # values for the config's references; never shown
     env = {**os.environ, **prep["env"], **secret_env}
     sb = _sandbox_start(prep, proxy)
+    if stream:
+        _stream_run(prep, env, sb, proxy, stream_format)
+        return
     if not as_json:
         _print_prep(prep)
         sys.stdout.flush()
@@ -3567,6 +3590,104 @@ def _run_cli_harness(prompt: str, as_json: bool, trust: bool = False, no_sandbox
     else:
         mark = "[ok]✓ success[/]" if ok else f"[fail]✗ failed[/] [muted](exit {r.returncode})[/]"
         console.print(f"{mark}  [muted]harness[/] {prep['harness_name']}  [muted]latency[/] {_secs(latency)}")
+    sys.exit(0 if ok else 1)
+
+
+def _pump_events(stream, harness: str, emit) -> None:
+    """Read the harness's stdout line by line and emit each line as one event.
+
+    A line that parses as a JSON object is passed through under `event` (so the
+    harness's own fields never collide with hlock's); anything else arrives as `text`.
+    """
+    for raw_line in stream:
+        line = raw_line.decode("utf-8", "replace").rstrip("\n")
+        if not line.strip():
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            emit({"kind": "event", "harness": harness, "event": parsed})
+        else:
+            emit({"kind": "event", "harness": harness, "text": line})
+    stream.close()
+
+
+def _stream_run(prep: dict, env: dict, sb: dict | None, proxy, stream_format: str) -> None:
+    """Run the locked agent, reporting events as they happen, and exit with its code.
+
+    ndjson (the default): one JSON object per line on stdout — `start`, `note` per prep
+    line, `event` per harness line, `done` with the summary `--json` would print. Markers
+    and events share the one stream, so a caller reads exactly one file.
+
+    raw: the harness's stdout is inherited and passes through byte for byte (its stderr
+    with it); hlock's markers go to stderr as JSON lines instead, so stdout stays exactly
+    what `codex exec --json` / `claude -p --output-format stream-json` would have written.
+    """
+    raw = stream_format == "raw"
+
+    def emit(obj: dict) -> None:
+        stream = sys.stderr if raw else sys.stdout
+        stream.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        stream.flush()
+
+    emit({"kind": "start", "harness": prep["harness"], "harness_name": prep["harness_name"], "argv": prep["argv"]})
+    for line in prep["notes"]:
+        emit({"kind": "note", "text": line})
+    if prep["missing_secrets"]:
+        emit({"kind": "note", "text": f"{len(prep['missing_secrets'])} secret(s) not set; their placeholders stay: "
+              + ", ".join(prep["missing_secrets"])})
+
+    session: list[str] = []
+    start = time.monotonic()
+    code: int | None = None
+    try:
+        if raw:
+            # nothing is captured: the harness writes to this process's own stdout/stderr
+            if sb:
+                before = json.loads(_control_snapshot(sb["project"]))
+                with _friendly_errors():
+                    try:
+                        code, _ = _sbx.run(sb, stdout=None)
+                    finally:
+                        _session_report(sb, session)
+                _control_report(sb["project"], before)
+            else:
+                code = subprocess.run(prep["argv"], env=env, check=False).returncode
+        else:
+            r_fd, w_fd = os.pipe()
+            w = os.fdopen(w_fd, "wb")
+            reader = threading.Thread(target=_pump_events, args=(os.fdopen(r_fd, "rb"), prep["harness"], emit),
+                                      daemon=True)
+            reader.start()
+            try:
+                if sb:
+                    before = json.loads(_control_snapshot(sb["project"]))
+                    with _friendly_errors():
+                        try:
+                            code, _ = _sbx.run(sb, stdout=w)
+                        finally:
+                            _session_report(sb, session)
+                    _control_report(sb["project"], before)
+                else:
+                    # the harness's stderr joins its stdout, so nothing it says is lost
+                    code = subprocess.run(prep["argv"], env=env, stdout=w, stderr=subprocess.STDOUT, check=False).returncode
+            finally:
+                w.close()
+                reader.join(timeout=30)
+    except OSError as e:
+        _fail(f"cannot start {prep['argv'][0]}: {e}")
+    finally:
+        if proxy:
+            proxy.stop()
+    for line in session:
+        emit({"kind": "note", "text": line})
+    latency = time.monotonic() - start
+    ok = code == 0
+    emit({"kind": "done", "success": ok, "exit_code": code if code is not None else 1,
+          "latency_s": round(latency, 3), "notes": prep["notes"] + session,
+          "missing_secrets": prep["missing_secrets"]})
     sys.exit(0 if ok else 1)
 
 

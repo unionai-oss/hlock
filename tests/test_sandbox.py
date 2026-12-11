@@ -117,6 +117,17 @@ def test_run_goes_through_the_runner_with_only_the_allowed_environment(box, capf
     assert not (box["project"] / ".hlock/env").exists()
 
 
+def test_run_stream_reports_events_through_the_runner(box, capfd):
+    pin(box)
+    r = invoke("run", "--stream", "hello")
+    assert r.exit_code == 0, r.output
+    events = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
+    kinds = [e["kind"] for e in events]
+    assert kinds[0] == "start" and kinds[-1] == "done" and events[-1]["success"] is True
+    assert any("CLAUDE RAN" in e.get("text", "") and "ARGS=-p hello" in e.get("text", "")
+               for e in events if e["kind"] == "event")
+
+
 def test_launch_dry_run_shows_the_wrapped_command_and_never_the_values(box):
     pin(box)
     r = invoke("launch", "--dry-run", "--json")

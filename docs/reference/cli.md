@@ -27,7 +27,7 @@ Failures print a one-line error with a hint and exit `1`.
 | [`pull`](#pull) | Pull someone else's lock from a git repository |
 | [`list`](#list) | List the locks you've pulled |
 | [`rm`](#rm) | Remove pulled locks |
-| [`run`](#run) | Run the locked agent on a prompt |
+| [`run`](#run) | Run the locked agent on a prompt, or stream its events as NDJSON |
 | [`evals`](#evals) | Write a starter eval pack from a template, check it, and grade with it |
 | [`decide`](#decide) | Ask a decision model typed questions, and answer harness hooks with one |
 | [`init`](#init) | Write a starter `harness.toml` |
@@ -905,7 +905,7 @@ Load `harness.lock` and run the locked agent on `PROMPT`. Exits `0` when it succ
 | `reference` | Runs the locked model on the offline reference provider. `--json` prints `success`, `model` and `cost_usd`. |
 
 ```bash
-hlock run PROMPT [--trust] [--no-sandbox] [--json]
+hlock run PROMPT [--trust] [--no-sandbox] [--json] [--stream [--stream-format ndjson|raw]]
 ```
 
 | Option | Description |
@@ -913,6 +913,36 @@ hlock run PROMPT [--trust] [--no-sandbox] [--json]
 | `--trust` | Approve every executable the lock would run. Without it, an agent CLI starts without what isn't [trusted](../guides/audit.md#executables) here, and a code harness doesn't start |
 | `--json` | Capture the outcome and print it as JSON |
 | `--no-sandbox` | Run without the lock's [sandbox](../guides/sandbox.md) (also `HLOCK_NO_SANDBOX=1`) |
+| `--stream` | Report an agent CLI's events as NDJSON on stdout as they happen, instead of one summary at the end. Mutually exclusive with `--json`; the `done` event carries the summary `--json` would print |
+| `--stream-format` | With `--stream`: `ndjson` (default) wraps each harness line as an event; `raw` passes the harness's stdout through byte for byte, with hlock's markers on stderr |
+
+### Streaming a run
+
+`--stream` applies to agent CLI harnesses only (a code harness or the reference harness
+has no event stream to report). In the default `ndjson` format, stdout is one JSON object
+per line, in this order:
+
+| `kind` | When | Fields |
+|---|---|---|
+| `start` | once, before the harness starts | `harness`, `harness_name`, `argv` |
+| `note` | as they come | `text` — preparation notes, unset secrets, what a sandboxed session copied back |
+| `event` | one per line the harness writes | `harness`, plus `event` when the line parses as a JSON object (the harness's own fields, passed through under this key) or `text` otherwise |
+| `done` | once, last | `success`, `exit_code`, `latency_s`, `notes`, `missing_secrets` |
+
+```json
+{"kind": "start", "harness": "claude-code", "harness_name": "Claude Code", "argv": ["claude", "-p", "hi"]}
+{"kind": "event", "harness": "claude-code", "event": {"type": "assistant", "message": {"content": []}}}
+{"kind": "done", "success": true, "exit_code": 0, "latency_s": 1.2, "notes": [], "missing_secrets": []}
+```
+
+A harness's JSONL (Claude's `stream-json`, Codex's `exec --json`) arrives under `event`
+without hlock adding to or reformatting it, so a caller that already parses one of those
+reads `line["event"]` and carries on. `--stream-format raw` skips the wrapping entirely:
+the harness's stdout (and stderr) are inherited and pass through byte for byte, while
+hlock's `start`/`note`/`done` markers go to stderr as JSON lines, so stdout stays exactly
+what `claude -p --output-format stream-json` or `codex exec --json` would have written.
+
+Exit codes are unchanged: `0` when the harness succeeded, `1` when it did not.
 
 ## `sandbox`
 
