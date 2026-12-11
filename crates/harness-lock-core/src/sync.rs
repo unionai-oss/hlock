@@ -666,7 +666,7 @@ fn parse_source(src: &str) -> (String, Option<String>) {
     }
 }
 
-fn install_step(id: String, kind: &str, what: &str, version: Option<&str>, source: Option<&str>, profile_install: &[crate::profiles::InstallMethod], opts: &SyncOptions, verify: Option<String>, ctx: &Ctx) -> Step {
+fn install_step(id: String, kind: &str, what: &str, version: Option<&str>, source: Option<&str>, bin: Option<&str>, profile_install: &[crate::profiles::InstallMethod], opts: &SyncOptions, verify: Option<String>, ctx: &Ctx) -> Step {
     let (method, package) = source.map(parse_source).unwrap_or_default();
     let vtxt = version.map(|v| format!(" {v}")).unwrap_or_default();
     if let Some(why) = install_values_problem(package.as_deref(), version) {
@@ -692,10 +692,50 @@ fn install_step(id: String, kind: &str, what: &str, version: Option<&str>, sourc
     };
     let manual_hint = profile_install.iter().find(|m| (m.method == method || m.method == "app" || m.method == "manual") && method_os(&m.method).is_none_or(|mo| mo == os)).and_then(|m| m.command.clone());
     let mut argv = install_command(&method, package.as_deref(), version, script.as_deref());
+    // Digest pins: a script's pinned artifacts are downloaded and verified before the
+    // command runs; the method's sha256 is the installed binary's digest, checked as the
+    // install finishes. A mismatch fails the step — the bytes that run are part of the
+    // pin, not just the version string. Only the command the recorded method produces is
+    // wrapped; a fallback to another method installs without the pin (launch still checks).
+    let direct = argv.is_some();
     if argv.is_none() {
         // neither the recorded method nor the native one can be scripted on this OS; fall
         // back to the profile's first scriptable method that's usable here and on PATH
         argv = profile_install.iter().filter(|m| method_os(&m.method).is_none_or(|mo| mo == os)).find_map(|m| install_command(&m.method, m.package.as_deref(), version, m.command.as_deref()).filter(|a| ctx.which(&a[0]).is_some()));
+    }
+    if direct {
+        if let Some(a) = argv.as_mut() {
+            let entry = profile_install.iter()
+                .filter(|m| m.method == method)
+                .find(|m| package.as_deref().is_none_or(|p| m.package.as_deref().is_none_or(|mp| mp == p)))
+                .or_else(|| profile_install.iter().find(|m| m.method == method));
+            let mut before: Vec<String> = Vec::new();
+            let mut after: Option<String> = None;
+            if let Some(e) = entry {
+                if a[0] == "sh" && a.len() == 3 {
+                    for art in &e.artifacts {
+                        let url = art.url.replace("{version}", &version.map(fsutil::shell_quote).unwrap_or_default());
+                        before.push(format!("t=$(mktemp) && curl -fsSL {url} -o \"$t\" && printf '%s  %s\\n' '{}' \"$t\" | shasum -a 256 -c - && rm -f \"$t\"", art.sha256));
+                    }
+                }
+                if let (Some(sha), Some(b)) = (&e.sha256, bin) {
+                    after = Some(format!("printf '%s  %s\\n' '{sha}' \"$(command -v {b})\" | shasum -a 256 -c -"));
+                }
+            }
+            if !before.is_empty() || after.is_some() {
+                let inner = if a[0] == "sh" && a.len() == 3 { a[2].clone() } else { shell_join(a) };
+                let mut cmd = before.join(" && ");
+                if !cmd.is_empty() {
+                    cmd.push_str(" && ");
+                }
+                cmd.push_str(&inner);
+                if let Some(s) = after {
+                    cmd.push_str(" && ");
+                    cmd.push_str(&s);
+                }
+                *a = vec!["sh".into(), "-c".into(), cmd];
+            }
+        }
     }
     let mut step = Step { id, kind: kind.into(), title: format!("Install {what}{vtxt}"), verify, ..Default::default() };
     match argv {
@@ -805,7 +845,7 @@ fn env_steps(lock: &Lockfile, opts: &SyncOptions, ctx: &Ctx) -> Vec<Step> {
     for b in &lock.environment.binaries {
         let id = format!("env:binary:{}", b.path);
         let title = format!("Install binary {}", b.path);
-        let ok = std::fs::read(&b.path).map(|d| crate::hash::sha256_bytes(&d) == b.sha256).unwrap_or(false);
+        let ok = std::fs::read(&b.path).map(|d| crate::hash::same_digest(&crate::hash::sha256_bytes(&d), &b.sha256)).unwrap_or(false);
         let cmd = format!("curl -fsSL {} -o {}.tmp && echo '{}  {}.tmp' | shasum -a 256 -c - && install {}.tmp {}", b.url, b.path, b.sha256, b.path, b.path, b.path);
         steps.push(Step {
             id, kind: "package".into(), title,
@@ -854,7 +894,13 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
         let bin = profile.binaries.first().cloned().unwrap_or_default();
         let verify = Some(if profile.is_app() { format!("hlock harness show {}", profile.id) } else { format!("{bin} {}", profile.version.args.join(" ")) });
         // an app updates itself, and installers only offer its current version: any is fine
-        let matches = probe.installed && (want.is_none() || probe.version.as_deref() == want || profile.is_app());
+        // the lock can pin the binary's bytes, not just its version: an installed binary
+        // whose digest no longer matches is not satisfied
+        let digest_ok = profile.is_app() || !probe.installed
+            || lock.harness.integrity.as_deref().is_none_or(|d| {
+                probe.binary.as_deref().is_some_and(|b| std::fs::read(b).is_ok_and(|data| crate::hash::same_digest(d, &crate::hash::sha256_hex(&data))))
+            });
+        let matches = probe.installed && digest_ok && (want.is_none() || probe.version.as_deref() == want || profile.is_app());
         if matches {
             let reason = match (want, probe.version.as_deref()) {
                 (Some(w), Some(v)) if w != v => format!("installed {v}; the lock pins {w}, and {} updates itself", profile.name),
@@ -871,7 +917,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
             // casks are macOS-only; elsewhere `brew` exists but can't install an app
             let methods: Vec<crate::profiles::InstallMethod> = profile.install.iter().filter(|m| m.method != "brew-cask" || ctx.os() == "macos").cloned().collect();
             let source = lock.harness.source.as_deref().filter(|s| !s.starts_with("brew-cask") || ctx.os() == "macos");
-            let mut s = install_step("harness".into(), "harness", &profile.name, None, source, &methods, opts, verify, ctx);
+            let mut s = install_step("harness".into(), "harness", &profile.name, None, source, Some(bin.as_str()), &methods, opts, verify, ctx);
             s.reason = s.reason.replace("; Homebrew installs the current version, which may differ from the pin", "").replace(&format!("{} is installed by hand", profile.name), "a download, installed by hand");
             if let Some(w) = want {
                 s.title = format!("Install {}", profile.name);
@@ -879,9 +925,17 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
             }
             steps.push(s);
         } else {
-            let mut s = install_step("harness".into(), "harness", &profile.name, want, lock.harness.source.as_deref(), &profile.install, opts, verify, ctx);
+            let mut s = install_step("harness".into(), "harness", &profile.name, want, lock.harness.source.as_deref(), Some(bin.as_str()), &profile.install, opts, verify, ctx);
             if probe.installed {
                 s.title = format!("Install {} {} (found {})", profile.name, want.unwrap_or("?"), probe.version.unwrap_or_else(|| "?".into()));
+            }
+            if probe.installed && !digest_ok {
+                // fail closed: reinstalling over a mismatched binary is a decision for a
+                // human, and the launch check would reject the result anyway
+                s.status = "manual".into();
+                s.action = None;
+                s.reason = format!("the installed binary's sha256 doesn't match the lock's pin {}…; reinstall it, or if the new bytes are reviewed, update harness.integrity in the lock",
+                    lock.harness.integrity.as_deref().unwrap_or("").chars().take(12).collect::<String>());
             }
             steps.push(s);
         }
@@ -1891,7 +1945,7 @@ fn runtime_steps(rt: &Runtime, used: &BTreeSet<(String, String)>, reg: &Registry
     if probe.installed {
         out.push(Step { id: format!("runtime:{}", rt.name), kind: "runtime".into(), title: format!("{} {}", profile.name, probe.version.unwrap_or_default()), reason: "installed".into(), ..Default::default() });
     } else {
-        let mut s = install_step(format!("runtime:{}", rt.name), "runtime", &profile.name, rt.version.as_deref(), rt.source.as_deref(), &profile.install, opts, Some(format!("{bin} --version")), ctx);
+        let mut s = install_step(format!("runtime:{}", rt.name), "runtime", &profile.name, rt.version.as_deref(), rt.source.as_deref(), Some(bin.as_str()), &profile.install, opts, Some(format!("{bin} --version")), ctx);
         if rt.source.is_none() {
             s.command = profile.install.iter().find_map(|m| install_command(&m.method, m.package.as_deref(), None, m.command.as_deref()).map(|a| shell_join(&a)).or_else(|| m.command.clone()));
         }
@@ -2736,6 +2790,74 @@ mod tests {
         assert!(install_command("npm", Some("--registry=evil"), None, None).is_none());
         assert!(install_values_problem(Some("@scope/pkg"), Some("2.1.0")).is_none());
         assert_eq!(install_command("script", None, Some("2.1+b"), Some("sh -s {version}")).unwrap()[2], "sh -s 2.1+b");
+    }
+
+    #[test]
+    fn install_steps_verify_pinned_digests() {
+        let hex = "a".repeat(64);
+        let (_dir, mut ctx) = sandbox("digest");
+        ctx.path = vec!["/bin".into(), "/usr/bin".into()]; // sh is on PATH
+        let opts = SyncOptions { install: true, ..Default::default() };
+        // a script install whose artifacts are pinned: downloaded and verified before the script runs
+        let methods = vec![crate::profiles::InstallMethod {
+            method: "script".into(),
+            command: Some("curl https://x/install.sh | bash -s {version}".into()),
+            artifacts: vec![crate::profiles::Artifact { url: "https://x/releases/x-{version}.tar.gz".into(), sha256: hex.clone() }],
+            ..Default::default()
+        }];
+        let s = install_step("harness".into(), "harness", "X", Some("1.2"), Some("script@1.2"), Some("x"), &methods, &opts, None, &ctx);
+        let Some(Action::Run { argv, .. }) = s.action.as_ref() else { panic!("{:?}", s) };
+        assert_eq!(&argv[0], "sh");
+        let cmd = &argv[2];
+        assert!(cmd.starts_with("t=$(mktemp) && curl -fsSL https://x/releases/x-1.2.tar.gz -o"), "{cmd}");
+        assert!(cmd.contains(&format!("printf '%s  %s\\n' '{hex}' \"$t\" | shasum -a 256 -c -")), "{cmd}");
+        assert!(cmd.ends_with("| bash -s 1.2"), "{cmd}"); // the script runs only after the digest checks
+        assert!(s.status == "auto", "{s:?}");
+        // the method's sha256: the installed binary's digest is checked as the install finishes
+        let methods2 = vec![crate::profiles::InstallMethod { method: "npm".into(), package: Some("@o/x".into()), sha256: Some(hex.clone()), ..Default::default() }];
+        let s2 = install_step("harness".into(), "harness", "X", Some("1.2"), Some("npm:@o/x@1.2"), Some("x"), &methods2, &opts, None, &ctx);
+        let Some(Action::Run { argv: argv2, .. }) = s2.action.as_ref() else { panic!("{:?}", s2) };
+        let cmd2 = &argv2[2];
+        assert!(cmd2.starts_with("npm install -g @o/x@1.2 && "), "{cmd2}");
+        assert!(cmd2.ends_with(&format!("printf '%s  %s\\n' '{hex}' \"$(command -v x)\" | shasum -a 256 -c -")), "{cmd2}");
+        // no digest declared: the command is untouched (npm isn't on the test's PATH, so
+        // this step is manual — what matters is that nothing was wrapped around it)
+        let plain = vec![crate::profiles::InstallMethod { method: "npm".into(), package: Some("@o/x".into()), ..Default::default() }];
+        let s3 = install_step("harness".into(), "harness", "X", Some("1.2"), Some("npm:@o/x@1.2"), Some("x"), &plain, &opts, None, &ctx);
+        assert_eq!(s3.command.as_deref(), Some("npm install -g @o/x@1.2"), "{:?}", s3);
+        assert!(s3.action.is_none() && s3.reason.contains("isn't on PATH"), "{:?}", s3);
+    }
+
+    #[test]
+    fn a_pinned_digest_that_no_longer_matches_is_reported() {
+        let (dir, ctx) = sandbox("digest-plan");
+        // a fake claude on PATH that reports its version
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude = bin.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"2.1.0 (Claude Code)\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ctx = Ctx { home: dir.join("home"), cwd: dir.join("proj"), env: BTreeMap::new(), path: vec![bin] };
+        let sha = crate::hash::sha256_bytes(&std::fs::read(&claude).unwrap());
+        let reg = Registry::builtin();
+        let lock_path = dir.join("proj/harness.lock");
+        let lock = |integrity: Option<&str>| Lockfile { harness: Harness { name: "claude-code".into(), version: Some("2.1.0".into()), integrity: integrity.map(str::to_string), ..Default::default() }, ..Default::default() };
+        // the digest matches: satisfied, as before
+        let p = plan(&lock(Some(&sha)), &lock_path, &reg, &ctx, &SyncOptions::default()).unwrap();
+        assert_eq!(step(&p, "harness").status, "satisfied");
+        // it doesn't: not satisfied, and not auto-reinstalled either — fail closed
+        let p = plan(&lock(Some(&"0".repeat(64))), &lock_path, &reg, &ctx, &SyncOptions { install: true, ..Default::default() }).unwrap();
+        let s = step(&p, "harness");
+        assert!(s.status == "manual" && s.action.is_none(), "{s:?}");
+        assert!(s.reason.contains("doesn't match the lock's pin 000000000000"), "{s:?}");
+        // no pin: unaffected
+        let p = plan(&lock(None), &lock_path, &reg, &ctx, &SyncOptions::default()).unwrap();
+        assert_eq!(step(&p, "harness").status, "satisfied");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

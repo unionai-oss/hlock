@@ -56,7 +56,7 @@ def pinned(tmp_path, monkeypatch, clean_env):
     (home / ".claude.json").write_text(json.dumps({"mcpServers": {"github": {
         "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_TOKEN": GH_TOKEN}}}}))
     assert invoke("pin", "--user", "--harness", "claude").exit_code == 0
-    return {"home": home, "bin": bindir}
+    return {"home": home, "project": project, "bin": bindir}
 
 
 def test_launch_same_harness_isolated(pinned):
@@ -106,6 +106,25 @@ def test_run_reports_a_failing_cli(pinned):
                'if [ "$1" = "--version" ]; then echo "2.1.0 (Claude Code)"; exit 0; fi\nexit 3\n')
     r = invoke("run", "--json", "hi")
     assert r.exit_code == 1 and json.loads(r.output)["exit_code"] == 3
+
+
+def test_launch_checks_the_pinned_digest(pinned):
+    import hashlib
+    lock_path = pinned["project"] / "harness.lock"
+    text = lock_path.read_text()
+    sha = hashlib.sha256((pinned["bin"] / "claude").read_bytes()).hexdigest()
+    # the lock pins the binary's bytes: a matching digest launches
+    text = text.replace("[harness]", f'[harness]\nintegrity = "{sha}"', 1)
+    lock_path.write_text(text)
+    r = invoke("launch", "--dry-run")
+    assert r.exit_code == 0, r.output
+    # a mismatched one fails closed — there is no flag to wave it through
+    lock_path.write_text(text.replace(sha, "0" * 64))
+    r = invoke("launch", "--dry-run")
+    assert r.exit_code == 1 and "bytes differ from the pin" in r.output, r.output
+    # and hlock audit reports the drift under the digest rule
+    r = invoke("audit")
+    assert r.exit_code == 1 and "doesn't match the lock's pin" in r.output, r.output
 
 
 def test_launch_refuses_a_version_mismatch(pinned, monkeypatch):

@@ -309,6 +309,24 @@ fn integrity(lock: &Lockfile, dir: &Path, contents: &[Content]) -> Vec<Problem> 
 /// Run the audit on a lock: integrity, hidden characters, executables, policy, secrets.
 /// With `strip`, hidden characters are taken out of vendored files first, and their digests
 /// and scans are updated in the lock.
+/// The harness binary itself: when the lock pins its bytes (`harness.integrity`), the
+/// installed binary must match — a re-published artifact under a pinned version is
+/// reported here, not left for `hlock launch` to trip over. `None` when there's nothing
+/// to check: no pin, no profile, not a CLI, or the binary isn't installed here.
+fn harness_problem(lock: &Lockfile, profile: Option<&HarnessProfile>, ctx: &Ctx) -> Option<Problem> {
+    let (want, p) = (lock.harness.integrity.as_deref()?, profile?);
+    if p.kind != "cli" {
+        return None;
+    }
+    let bin = p.binaries.iter().find_map(|b| ctx.which(b))?;
+    let have = std::fs::read(&bin).ok().map(|d| crate::hash::sha256_hex(&d));
+    if have.as_deref().is_some_and(|h| crate::hash::same_digest(want, h)) {
+        return None;
+    }
+    Some(problem("integrity", "error", &bin.to_string_lossy(), "hlock/integrity/digest",
+        format!("harness {}: the installed binary's sha256 doesn't match the lock's pin {}…", p.name, want.trim_start_matches("sha256:").chars().take(12).collect::<String>())))
+}
+
 pub fn run(lock_path: &Path, reg: &crate::profiles::Registry, ctx: &Ctx, ci: bool, strip: bool, verbose: bool) -> crate::error::Result<Report> {
     let mut lock = Lockfile::load(lock_path)?;
     let dir = crate::sync::lock_dir_of(lock_path, ctx);
@@ -333,7 +351,10 @@ pub fn run(lock_path: &Path, reg: &crate::profiles::Registry, ctx: &Ctx, ci: boo
     let contents = contents(&lock, &dir, profile, ctx);
 
     // 1. integrity
-    let integrity = integrity(&lock, &dir, &contents);
+    let mut integrity = integrity(&lock, &dir, &contents);
+    if let Some(p) = harness_problem(&lock, profile, ctx) {
+        integrity.push(p);
+    }
 
     // 2. content
     let scanned = scan_contents(&contents);
@@ -518,5 +539,33 @@ mod tests {
         let e = blocking(&[f.clone()], &[], "skill x").unwrap_err().to_string();
         assert!(e.contains("U+202E") && e.contains("--allow-hidden") && e.contains("nothing was written"), "{e}");
         assert!(blocking(&[f], &["skills/x/SKILL.md".into()], "skill x").is_ok());
+    }
+
+    #[test]
+    fn the_pinned_harness_binary_is_checked() {
+        let dir = std::env::temp_dir().join(format!("hlock-audit-digest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let claude = dir.join("bin/claude");
+        std::fs::write(&claude, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ctx = Ctx { home: dir.join("home"), cwd: dir.join("proj"), env: std::collections::BTreeMap::new(), path: vec![dir.join("bin")] };
+        let reg = crate::profiles::Registry::builtin();
+        let profile = reg.harness("claude-code").unwrap();
+        let sha = crate::hash::sha256_bytes(&std::fs::read(&claude).unwrap());
+        let lock = |integrity: Option<&str>| Lockfile { harness: crate::lockfile::Harness { name: "claude-code".into(), integrity: integrity.map(str::to_string), ..Default::default() }, ..Default::default() };
+        // the installed binary matches the pin: nothing reported
+        assert!(harness_problem(&lock(Some(&sha)), Some(profile), &ctx).is_none());
+        // it doesn't: reported, as an error under the digest rule
+        let bad = harness_problem(&lock(Some(&"0".repeat(64))), Some(profile), &ctx).expect("mismatch");
+        assert!(bad.severity == "error" && bad.rule == "hlock/integrity/digest", "{bad:?}");
+        assert!(bad.message.contains("doesn't match the lock's pin 000000000000"), "{bad:?}");
+        // nothing pinned, or no profile: nothing to check
+        assert!(harness_problem(&lock(None), Some(profile), &ctx).is_none());
+        assert!(harness_problem(&lock(Some(&sha)), None, &ctx).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
