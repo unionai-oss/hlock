@@ -34,6 +34,8 @@ of them are installed on your machine.
 | [GitHub Copilot CLI](https://github.com/github/copilot-cli) | GitHub | `copilot-cli` (`copilot`, `github-copilot`) | basic | — | `npm`, `brew` |
 | [Goose](https://block.github.io/goose) | Block | `goose` (`block-goose`) | basic | ✓ | `brew`, `script` |
 | [Amp](https://ampcode.com) | Sourcegraph | `amp` (`ampcode`, `sourcegraph-amp`) | basic | — | `npm`, `script` |
+| [Aider](https://aider.chat) | Aider | `aider` (`aider-chat`) | basic | ✓ | `pip`, `uv-tool` |
+| [Qwen Code](https://github.com/QwenLM/qwen-code) | Qwen | `qwen` (`qwen-code`) | basic | ✓ | `npm` |
 <!-- /generated:clis -->
 
 **Name in hlock** is what you pass to `--harness` or put in `[target] harness`. Any alias
@@ -65,6 +67,8 @@ of the harness's own that `pin` reads.
 | GitHub Copilot CLI | ✓ | — | ✓ | ✓ | — | `AGENTS.md`, `.github/copilot-instructions.md` | — | approve (hooks) |
 | Goose | ✓ | — | ✓ | ✓ | — | `.goosehints`, `AGENTS.md` | ✓ | — |
 | Amp | — | — | ✓ | ✓ | — | `AGENTS.md` | — | approve, stop (plugin) |
+| Aider | ✓ | — | — | — | — | — | by hand | — |
+| Qwen Code | ✓ | — | ✓ | ✓ | — | `QWEN.md`, `AGENTS.md` | by hand | — |
 <!-- /generated:capture -->
 
 - **Model**: the configured model, which `pin` records and `launch` passes to the harness.

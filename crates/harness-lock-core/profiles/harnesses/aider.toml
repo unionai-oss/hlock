@@ -1,0 +1,46 @@
+# Harness profile: Aider.
+id = "aider"
+name = "Aider"
+kind = "cli"
+aliases = ["aider-chat"]
+vendor = "Aider"
+homepage = "https://aider.chat"
+support = "basic"
+open-source = true
+local-models = true
+binaries = ["aider"]
+version = { args = ["--version"] }
+# No user-level config directory: aider keeps `.aider.conf.yml` in the git root,
+# cwd or home, and history files (`.aider.chat.history.md`, `.aider.input.history`)
+# next to the repo. No instruction file is auto-loaded either: CONVENTIONS.md is
+# read only via `--read` or a configured `read:` list, so it isn't declared here.
+
+api-keys = [
+  { provider = "openai", env = "OPENAI_API_KEY" },
+  { provider = "anthropic", env = "ANTHROPIC_API_KEY" },
+  { provider = "google", env = "GEMINI_API_KEY" },
+]
+
+# The PyPI distribution is `aider-chat`; the `aider` name on PyPI is an
+# unrelated package. `aider-install` (pipx-style installer) is the documented
+# route, but hlock's pip/uv-tool methods install the distribution directly.
+[[install]]
+method = "pip"
+package = "aider-chat"
+[[install]]
+method = "uv-tool"
+package = "aider-chat"
+
+[files.conf]
+path = ".aider.conf.yml"
+format = "yaml"
+restore = "record"
+
+[model]
+default = ["conf#/model"]
+# No default-provider: aider talks to OpenAI, Anthropic, Google, OpenRouter and
+# local endpoints alike, so a locked model is always worth passing via --model.
+
+[launch]
+model-flag = "--model"
+prompt = ["--message", "{prompt}"]  # `hlock run`: one message, process the reply, exit

@@ -32,6 +32,8 @@ const BUILTIN_HARNESSES: &[(&str, &str)] = &[
     ("copilot-cli", include_str!("../profiles/harnesses/copilot-cli.toml")),
     ("goose", include_str!("../profiles/harnesses/goose.toml")),
     ("amp", include_str!("../profiles/harnesses/amp.toml")),
+    ("aider", include_str!("../profiles/harnesses/aider.toml")),
+    ("qwen", include_str!("../profiles/harnesses/qwen.toml")),
     // autonomous agents: long-running gateways (`autonomous = true`)
     ("openclaw", include_str!("../profiles/harnesses/openclaw.toml")),
     ("nanobot", include_str!("../profiles/harnesses/nanobot.toml")),
@@ -1358,6 +1360,30 @@ mod tests {
         assert!(r.runtime("ollama").is_some());
         assert_eq!(r.harness("claude").unwrap().id, "claude-code");
         assert_eq!(r.runtime("lms").unwrap().id, "lmstudio");
+        // Aider and Qwen Code: multi-protocol CLIs with no default provider, so a
+        // locked model is always worth passing; aider installs from `aider-chat`
+        // (the bare `aider` name on PyPI is an unrelated package).
+        for id in ["aider", "qwen"] {
+            let h = r.harness(id).unwrap();
+            assert_eq!(h.kind, "cli", "{id}");
+            assert_eq!(h.support, "basic", "{id}");
+            assert!(h.model.default_provider.is_none(), "{id}");
+            assert!(!h.api_keys.is_empty(), "{id}");
+        }
+        assert_eq!(r.harness("aider-chat").unwrap().id, "aider");
+        assert_eq!(r.harness("qwen-code").unwrap().id, "qwen");
+        assert!(r
+            .harness("aider")
+            .unwrap()
+            .install
+            .iter()
+            .any(|m| m.method == "pip" && m.package.as_deref() == Some("aider-chat")));
+        // qwen's MCP sources name declared files
+        let q = r.harness("qwen").unwrap();
+        for s in q.mcp.sources.iter().chain(std::iter::once(&q.mcp.write.clone().unwrap())) {
+            let (file, _) = s.split_once('#').unwrap();
+            assert!(q.files.contains_key(file), "qwen: {s}");
+        }
     }
 
     #[test]
