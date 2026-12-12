@@ -260,6 +260,24 @@ in its [sandbox](../guides/sandbox.md) when it covers `graders` (unless `no_sand
 (False, 0.67, [('artifact:greetings.md', True), ('tests:greet_people/check.py', False)])
 ```
 
+### `behavior`
+
+```python
+behavior(paths) -> str
+```
+
+The behavior of agent trace files, like [`hlock behavior`](cli.md#behavior). Each path is a
+JSONL file as `codex exec --json` or `claude -p --output-format stream-json` writes, a JSON
+array of events, a `{"events": […]}` object, or a single event object. Returns JSON:
+`trials` (one per path, snake_case fields, null where the trace didn't show the metric) and
+`aggregate` (the average, the `[evidence.behavior]` shape, or null when no trace showed
+anything).
+
+```python
+>>> json.loads(hl.behavior(["session.jsonl"]))["trials"][0]["tool_calls"]
+3
+```
+
 ### `sandbox_info`
 
 ```python

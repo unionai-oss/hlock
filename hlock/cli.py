@@ -46,6 +46,7 @@ from hlock import (
     __version__,
     agent_run,
     backend_describe,
+    behavior,
     harness_profile,
     harnesses,
     is_pull_source,
@@ -3471,6 +3472,61 @@ def _pin_tree(lock: dict) -> Tree:
             off = "" if n.get("enabled", True) else "  [muted](disabled)[/]"
             node.add(f"{n['name']} {n.get('version') or ''}  [muted]{n['kind']}[/]{off}")
     return root
+
+
+@main.command("behavior")
+@click.argument("traces", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False))
+@click.option("--json", "as_json", is_flag=True, help="Print the behaviors and their average as JSON.")
+def behavior_cmd(traces: tuple[str, ...], as_json: bool) -> None:
+    """Read how an agent worked from its trace files: tokens, tool calls, silent stretches,
+    subagents, and the last message's heuristics.
+
+    TRACE is a JSONL file as [cmd]codex exec --json[/] or [cmd]claude -p --output-format
+    stream-json[/] writes, a JSON array of events, or a [path]{"events": […]][/] object.
+    With several traces, the average is the same [key]\\[evidence.behavior][/] a resolved
+    lock carries.
+    """
+    with _friendly_errors():
+        out = json.loads(behavior(list(traces)))
+    if as_json:
+        console.print_json(data=out)
+        return
+    t = Table.grid(padding=(0, 2))
+    t.add_column(style="key", no_wrap=True)
+    t.add_column()
+    n = len(out["trials"])
+    t.add_row("traces", f"[bold]{n}[/]" + ("" if n > 1 else "  [muted](one trace: no average)[/]"))
+    for row in _trace_rows(out["trials"]):
+        t.add_row(*row)
+    agg = out["aggregate"] if n > 1 else None
+    if agg:
+        for key, value in _behavior_rows(agg):
+            t.add_row(f"avg {key}", value)
+    console.print(Panel(t, title="[brand]📈 behavior[/]", title_align="left", border_style="magenta"))
+
+
+def _trace_rows(trials: list[dict]) -> list[tuple[str, str]]:
+    """Per-trial rows for the behavior panel: only what each trace showed."""
+    rows = []
+    for i, b in enumerate(trials, 1):
+        cells = []
+        if b.get("input_tokens") is not None or b.get("output_tokens") is not None:
+            cells.append(f"{_count(b.get('input_tokens'))} in  ·  {_count(b.get('output_tokens'))} out")
+        if b.get("tool_calls") is not None:
+            cells.append(f"{b['tool_calls']} tool calls")
+        if b.get("longest_silent_stretch") is not None:
+            cells.append(f"silent stretch {b['longest_silent_stretch']}")
+        if b.get("subagents") is not None:
+            cells.append(f"{b['subagents']} subagents")
+        last = []
+        if b.get("asks_approval"):
+            last.append("asks approval")
+        if b.get("early_stop"):
+            last.append("stops early")
+        if last:
+            cells.append("  ·  ".join(last) + "  [muted](heuristic)[/]")
+        rows.append((f"trace {i}", "  ·  ".join(cells) if cells else "[muted]nothing the trace shows[/]"))
+    return rows
 
 
 @main.command()

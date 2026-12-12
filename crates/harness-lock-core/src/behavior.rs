@@ -246,6 +246,42 @@ pub fn from_trace(trace: &Value) -> TrialBehavior {
     for e in events.as_array().into_iter().flatten() {
         w.event(e);
     }
+    finish(&mut w)
+}
+
+/// Read a trace from a file's text: JSONL (one event per line, as `codex exec --json`
+/// and `claude -p --output-format stream-json` write), a JSON array of events, a
+/// `{"events": […]}` object, or a single event object. Blank lines are skipped; a line
+/// that isn't JSON is an error naming its number.
+pub fn from_trace_text(text: &str) -> Result<TrialBehavior, String> {
+    let trimmed = text.trim();
+    // The whole text is one JSON document: an array of events or an `{"events": […]}`
+    // wrapper; a bare event object is that one event.
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(match &v {
+            Value::Array(_) => from_trace(&v),
+            Value::Object(o) if o.contains_key("events") => from_trace(&v),
+            Value::Object(_) => from_trace(&Value::Array(vec![v])),
+            _ => return Err("trace isn't a JSON array or object of events".into()),
+        });
+    }
+    // JSONL: one event per line.
+    let mut events = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("trace line {} isn't valid JSON: {e}", i + 1))?;
+        events.push(v);
+    }
+    if events.is_empty() {
+        return Err("trace is empty".into());
+    }
+    Ok(from_trace(&Value::Array(events)))
+}
+
+fn finish(w: &mut Walk) -> TrialBehavior {
     let (input, output) = match w.result_usage {
         Some((i, o)) => (Some(i), Some(o)),
         None => (w.input, w.output),
@@ -511,6 +547,38 @@ mod tests {
         // text alone doesn't say there were no tool calls
         let b = from_trace(&json!([{"type": "text", "text": "Done."}]));
         assert_eq!((b.tool_calls, b.longest_silent_stretch, b.early_stop), (None, None, Some(false)));
+    }
+
+    #[test]
+    fn trace_text_reads_jsonl_arrays_wrappers_and_single_events() {
+        // JSONL, as `codex exec --json` and `claude -p --output-format stream-json` write
+        let jsonl = concat!(
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"command_execution\"}}\n",
+            "\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Fixed it.\"}}\n",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":500,\"output_tokens\":40}}\n",
+        );
+        let b = from_trace_text(jsonl).unwrap();
+        assert_eq!((b.tool_calls, b.output_tokens, b.input_tokens), (Some(1), Some(40), Some(500)));
+
+        // a JSON array of events, pretty-printed
+        let b = from_trace_text(&serde_json::to_string_pretty(&json!([{"type": "tool.call", "name": "a"}])).unwrap()).unwrap();
+        assert_eq!(b.tool_calls, Some(1));
+
+        // a `{"events": […]}` wrapper, as the resolver stores traces
+        let b = from_trace_text(&json!({"events": [{"type": "tool.call", "name": "a"}, {"type": "tool.call", "name": "b"}]}).to_string()).unwrap();
+        assert_eq!(b.tool_calls, Some(2));
+
+        // a single event object
+        let b = from_trace_text(&json!({"type": "llm.call", "usage": {"input_tokens": 7, "output_tokens": 3}}).to_string()).unwrap();
+        assert_eq!((b.input_tokens, b.output_tokens), (Some(7), Some(3)));
+
+        // errors name what's wrong
+        assert!(from_trace_text("").is_err());
+        assert!(from_trace_text("   \n ").unwrap_err().contains("empty"));
+        let e = from_trace_text("{\"type\": \"tool.call\"}\nnot json\n").unwrap_err();
+        assert!(e.contains("line 2"), "{e}");
+        assert!(from_trace_text("\"just a string\"").is_err());
     }
 
     #[test]

@@ -933,6 +933,33 @@ fn check_pin(py: Python<'_>, path: String, prefix: Option<String>, manifest: Opt
     })
 }
 
+/// The behavior of one or more agent trace files (`hlock behavior`): each is JSONL as
+/// `codex exec --json` or `claude -p --output-format stream-json` writes, a JSON array
+/// of events, or a `{"events": […]}` object. Returns JSON with each trace's behavior
+/// (`trials`, snake_case fields) and their average (`aggregate`, the `[evidence.behavior]`
+/// shape, kebab-case fields, null when no trace showed anything).
+#[pyfunction]
+#[pyo3(signature = (paths))]
+fn behavior(paths: Vec<String>) -> PyResult<String> {
+    let mut behaviors = Vec::with_capacity(paths.len());
+    for p in &paths {
+        let path = Path::new(p);
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| core::error::io_at(path, e))
+            .map_err(py_err)?;
+        let b = core::behavior::from_trace_text(&text)
+            .map_err(|e| HarnessLockError::new_err(format!("{p}: {e}")))?;
+        behaviors.push(b);
+    }
+    if behaviors.is_empty() {
+        return Err(HarnessLockError::new_err("no traces given"));
+    }
+    Ok(json_str(serde_json::json!({
+        "trials": behaviors,
+        "aggregate": core::behavior::aggregate(behaviors.iter()),
+    })))
+}
+
 /// Pull the lock at `source` (`github:…`, `gitlab:…`, `git:…`, or a repository URL) into
 /// the store as `~/.hlock/pulls/<name>/harness.lock`, or into the project file `out`.
 /// Returns JSON with the lock, its path and name, the source, the commit, the diff from a
@@ -2490,6 +2517,7 @@ fn _hlock(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(union_pull, m)?)?;
     m.add_function(wrap_pyfunction!(is_union_source, m)?)?;
     m.add_function(wrap_pyfunction!(check_pin, m)?)?;
+    m.add_function(wrap_pyfunction!(behavior, m)?)?;
     m.add_function(wrap_pyfunction!(deps_prepare, m)?)?;
     m.add_function(wrap_pyfunction!(deps_commit, m)?)?;
     m.add_function(wrap_pyfunction!(deps_measure, m)?)?;
