@@ -194,6 +194,41 @@ harness's environment, instead of writing the value into the file. Set it only w
 harness expands references everywhere hlock writes secrets in that file. See
 [Secrets](secrets.md#where-values-go).
 
+### Digest pinning
+
+A version string says which release a lock means; a digest says which *bytes* it means.
+An `[[install]]` method can pin both:
+
+```toml
+[[install]]
+method = "script"
+command = "curl -fsSL https://example.com/install.sh | bash -s {version}"
+# the release artifact the script fetches, pinned by digest ({version} is substituted):
+# `hlock sync --install` downloads and verifies it before the script runs
+artifacts = [{ url = "https://example.com/releases/my-agent-{version}.tar.gz", sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }]
+# the sha256 the installed binary must have, checked as the install finishes
+sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+`sha256` is 64 lowercase hex characters, on the method and on each artifact; a profile
+that carries anything else fails to parse. When the detected install method declares a
+`sha256`, [`hlock pin`](../reference/cli.md#pin) records it in the lock as `harness.integrity`, and
+from then on the bytes are part of the pin:
+
+- [`hlock sync --install`](../reference/cli.md#sync) downloads each pinned artifact and verifies its
+  digest **before** the install command runs, and verifies the installed binary's digest
+  as the install finishes. A mismatch fails the step — it is an error, not a silent install.
+- [`hlock launch`](../reference/cli.md#launch) checks the installed binary's digest against
+  `harness.integrity` before it runs, and refuses on a mismatch. There is no flag to wave
+  it through: update the lock (after reviewing the new bytes) or reinstall.
+- [`hlock audit`](../reference/cli.md#audit) reports an installed binary whose digest no longer matches
+  the lock, under the `hlock/integrity/digest` rule.
+
+A lock's `harness.integrity` can also be set by hand — a control plane that builds the
+lock programmatically can pin digests its profiles don't carry. Built-in profiles don't
+declare digests: a release's bytes differ per platform and per mirror, so the digest
+belongs where the platform is known.
+
 ### Field reference
 
 | Field | Meaning |
@@ -209,7 +244,7 @@ harness expands references everywhere hlock writes secrets in that file. See
 | `version.args` | Arguments that print the version; the first dotted number is used |
 | `active-env` | Variables whose presence means hlock runs inside this harness |
 | `config-root` | `env`, `suffix`, `default` |
-| `install` | Install methods, most preferred first: `method`, `package`, `command`, `path-hints`. An `app` method is a download, with `command` as the hint. `brew`/`brew-cask` are macOS and `winget`/`scoop`/`choco` are Windows; when a lock recorded one of those and hlock syncs on another OS, it falls back to this list's method that runs there (see [sync](sync.md)) |
+| `install` | Install methods, most preferred first: `method`, `package`, `command`, `path-hints`, `sha256`, `artifacts` (see [Digest pinning](#digest-pinning)). An `app` method is a download, with `command` as the hint. `brew`/`brew-cask` are macOS and `winget`/`scoop`/`choco` are Windows; when a lock recorded one of those and hlock syncs on another OS, it falls back to this list's method that runs there (see [sync](sync.md)) |
 | `files.<id>` | `path`, `isolated`, `format`, `restore`, `pointers`, `env-ref` |
 | `model` | `default`, `small`, `provider`, `base-url` sources; `format`; `default-provider` |
 | `providers` | `source`, plus pointers into each provider for `base-url` and `models` |

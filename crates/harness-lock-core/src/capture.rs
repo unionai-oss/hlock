@@ -1887,6 +1887,9 @@ fn capture_as(profile: &HarnessProfile, reg: &Registry, ctx: &Ctx, project: Opti
             name: profile.id.clone(),
             version: probe.version.clone(),
             source: probe.source.clone(),
+            // the sha256 the detected install method declares for the binary, when it
+            // declares one: the bytes that run become part of the pin
+            integrity: crate::profiles::declared_integrity(profile, &probe),
             config: Some(config_digest),
             ..Default::default()
         },

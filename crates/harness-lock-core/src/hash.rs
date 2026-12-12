@@ -21,6 +21,12 @@ pub fn sha256_text(s: &str) -> String {
     sha256_bytes(s.as_bytes())
 }
 
+/// Whether two digests name the same bytes: `sha256:<hex>` and the bare hex are the
+/// same digest, written whichever way the lock, manifest or profile carries it.
+pub fn same_digest(a: &str, b: &str) -> bool {
+    a.trim_start_matches("sha256:") == b.trim_start_matches("sha256:")
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {

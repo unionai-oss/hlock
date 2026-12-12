@@ -675,6 +675,19 @@ pub fn prepare(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opt
                 prep.notes.push(format!("running {} {have}; the lock pins {want}", target.name));
             }
         }
+        // the lock can pin the binary's bytes, not just its version: a re-published
+        // artifact under a pinned version, or a swapped binary, fails closed here
+        if let Some(want) = lock.harness.integrity.as_deref() {
+            let have = std::fs::read(&bin)
+                .map(|d| crate::hash::sha256_hex(&d))
+                .map_err(|e| Error::Profile(format!("cannot check {}'s binary {bin}: {e}", target.name)))?;
+            if !crate::hash::same_digest(want, &have) {
+                return Err(Error::Profile(format!(
+                    "{}'s binary ({bin}) has sha256 {}…; the lock pins {}… — the bytes differ from the pin. Reinstall the pinned version (hlock sync --install), or if the new bytes are reviewed, update harness.integrity in the lock",
+                    target.name, &have[..12], want.trim_start_matches("sha256:").chars().take(12).collect::<String>()
+                )));
+            }
+        }
     }
 
     let mut argv = vec![bin];

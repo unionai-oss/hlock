@@ -203,6 +203,46 @@ pub struct InstallMethod {
     pub command: Option<String>,
     /// Substrings of the binary's real path that identify this install method.
     pub path_hints: Vec<String>,
+    /// The sha256 (hex) the harness binary this method installs must have. `hlock pin`
+    /// records it in the lock (`harness.integrity`), `hlock sync --install` verifies it as
+    /// the install runs, and `hlock launch` checks it before the binary runs: a digest that
+    /// doesn't match is an error, not a silent install — the bytes that run are part of the
+    /// pin, not just the version string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// For `script` methods: the exact release artifact(s) the script fetches, pinned by
+    /// digest (`{version}` is substituted into the url). `hlock sync --install` downloads
+    /// each and verifies its digest before the script runs, and fails closed on a mismatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<Artifact>,
+}
+
+/// A release artifact an install method fetches, pinned by sha256 (hex).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Artifact {
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Why an install method's digest fields can't be used, if they can't: a sha256 must be
+/// 64 hex characters, and an artifact needs both a url and a digest.
+pub fn install_method_problem(m: &InstallMethod) -> Option<String> {
+    let hex64 = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    if let Some(s) = &m.sha256 {
+        if !hex64(s) {
+            return Some(format!("install method {:?}: sha256 {s:?} isn't 64 lowercase hex characters", m.method));
+        }
+    }
+    for a in &m.artifacts {
+        if a.url.is_empty() || a.sha256.is_empty() {
+            return Some(format!("install method {:?}: an artifact needs both a url and a sha256", m.method));
+        }
+        if !hex64(&a.sha256) {
+            return Some(format!("install method {:?}: artifact {}'s sha256 isn't 64 lowercase hex characters", m.method, a.url));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -746,6 +786,11 @@ pub fn parse_harness(text: &str, origin: &str) -> Result<HarnessProfile> {
     if p.kind.is_empty() {
         p.kind = if p.run.entrypoint.is_some() || !p.run.command.is_empty() { "custom" } else { "cli" }.into();
     }
+    for m in &p.install {
+        if let Some(why) = install_method_problem(m) {
+            return Err(Error::Profile(format!("invalid harness profile {origin}: {why}")));
+        }
+    }
     p.origin = origin.to_string();
     Ok(p)
 }
@@ -1222,6 +1267,18 @@ fn find_method<'a>(install: &'a [InstallMethod], method: &str) -> Option<&'a Ins
     install.iter().find(|m| m.method == method)
 }
 
+/// The sha256 the detected install method's profile entry declares for the harness
+/// binary, if any: what `hlock pin` records in the lock as `harness.integrity`, so
+/// `hlock sync`, `hlock check` and `hlock launch` can verify the bytes that run.
+pub fn declared_integrity(profile: &HarnessProfile, probe: &Probe) -> Option<String> {
+    let method = probe.method.as_deref()?;
+    let src = probe.source.as_deref().unwrap_or("");
+    profile.install.iter()
+        .filter(|m| m.method == method && m.sha256.is_some())
+        .find(|m| m.package.as_deref().is_none_or(|p| src.contains(p)))
+        .and_then(|m| m.sha256.clone())
+}
+
 /// The `name` of the nearest `package.json` above a file inside `node_modules`.
 fn npm_package_name(file: &Path) -> Option<String> {
     let mut dir = file.parent();
@@ -1384,6 +1441,39 @@ mod tests {
             let (file, _) = s.split_once('#').unwrap();
             assert!(q.files.contains_key(file), "qwen: {s}");
         }
+    }
+
+    #[test]
+    fn install_digests_are_validated_and_recorded() {
+        let hex = "a".repeat(64);
+        // a profile that pins its install method's bytes parses
+        let p = parse_harness(&format!("id = \"x\"\nname = \"X\"\nkind = \"cli\"\nbinaries = [\"x\"]\n[[install]]\nmethod = \"script\"\ncommand = \"curl x | sh\"\nsha256 = \"{hex}\"\n[[install.artifacts]]\nurl = \"https://example.com/x-{{version}}.tar.gz\"\nsha256 = \"{hex}\"\n"), "test").unwrap();
+        assert_eq!(p.install[0].sha256.as_deref(), Some(hex.as_str()));
+        assert_eq!(p.install[0].artifacts.len(), 1);
+        assert_eq!(p.install[0].artifacts[0].url, "https://example.com/x-{version}.tar.gz");
+        // a malformed digest fails the parse rather than being ignored
+        let bad = parse_harness("id = \"x\"\n[[install]]\nmethod = \"npm\"\npackage = \"x\"\nsha256 = \"nope\"\n", "test");
+        let msg = bad.unwrap_err().to_string();
+        assert!(msg.contains("64 lowercase hex"), "{msg}");
+        let bad_art = parse_harness(&format!("id = \"x\"\n[[install]]\nmethod = \"script\"\ncommand = \"s\"\n[[install.artifacts]]\nurl = \"https://x/y\"\nsha256 = \"{}\"\n", "B".repeat(64)), "test");
+        assert!(bad_art.is_err());
+        let bad_art2 = parse_harness("id = \"x\"\n[[install]]\nmethod = \"script\"\ncommand = \"s\"\n[[install.artifacts]]\nsha256 = \"a\"\n", "test");
+        let msg2 = bad_art2.unwrap_err().to_string();
+        assert!(msg2.contains("needs both a url and a sha256"), "{msg2}");
+        // declared_integrity: the digest the detected method declares for the binary
+        let probe = Probe { id: "x".into(), installed: true, method: Some("script".into()), source: Some("script@1.0".into()), ..Default::default() };
+        assert_eq!(declared_integrity(&p, &probe).as_deref(), Some(hex.as_str()));
+        // another method: nothing declared for it
+        let npm = Probe { method: Some("npm".into()), source: Some("npm:x@1.0".into()), ..Default::default() };
+        assert_eq!(declared_integrity(&p, &npm), None);
+        // a package-qualified method picks the entry whose package the source names
+        let p2 = parse_harness(&format!("id = \"x\"\n[[install]]\nmethod = \"npm\"\npackage = \"@o/x\"\nsha256 = \"{hex}\"\n[[install]]\nmethod = \"npm\"\npackage = \"@o/other\"\n"), "test").unwrap();
+        let other = Probe { method: Some("npm".into()), source: Some("npm:@o/other@1.0".into()), ..Default::default() };
+        assert_eq!(declared_integrity(&p2, &other), None); // the matching entry declares no digest
+        let mine = Probe { method: Some("npm".into()), source: Some("npm:@o/x@1.0".into()), ..Default::default() };
+        assert_eq!(declared_integrity(&p2, &mine).as_deref(), Some(hex.as_str()));
+        // nothing detected: nothing recorded
+        assert_eq!(declared_integrity(&p, &Probe::default()), None);
     }
 
     #[test]
