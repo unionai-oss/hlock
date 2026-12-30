@@ -87,13 +87,39 @@ pub enum Action {
         /// Write secrets as this environment reference template instead of values.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env_ref: Option<String>,
+        /// Expected content digest of `vendored`, re-verified before writing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
     },
     /// Copy a vendored directory (a skill) into place.
-    CopyDir { from: PathBuf, to: PathBuf },
+    CopyDir {
+        from: PathBuf,
+        to: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
     /// Copy a file (an instruction file) into place.
-    CopyFile { from: PathBuf, to: PathBuf },
+    CopyFile {
+        from: PathBuf,
+        to: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
     /// Fetch a skill from git at a commit.
-    GitSkill { url: String, commit: String, subpath: String, to: PathBuf, name: String, scripts: Option<Vec<String>> },
+    GitSkill {
+        url: String,
+        commit: String,
+        subpath: String,
+        to: PathBuf,
+        name: String,
+        scripts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_hidden: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allowed: bool,
+    },
     /// Run a command.
     Run { argv: Vec<String>, env: BTreeMap<String, String> },
     /// Move a path aside to `<path>.hlock-bak`.
@@ -536,23 +562,78 @@ fn vendored_path(lock_dir: &Path, rel: &str) -> Option<PathBuf> {
     (fsutil::safe_rel(rel) && fsutil::within(lock_dir, &p)).then_some(p)
 }
 
-/// Whether `p` is strictly under one of `dirs` (never one of them itself). Checks `p`'s
-/// resolved parent rather than following a symlink at `p` itself, so a symlinked skill
+/// Resolve `p` if it is strictly under one of `dirs` (never one of them itself). Checks
+/// `p`'s resolved parent rather than following a symlink at `p` itself, so a symlinked skill
 /// directory (e.g. `~/.claude/skills/foo -> ~/.agents/skills/foo`) is allowed while
 /// traversal and symlinked parent directories escaping `dirs` are still rejected. A
 /// symlink at `p` must lead to a skill (a directory with a `SKILL.md`), or nowhere (a
 /// dangling link, which sync replaces): a link to `/etc` or another project isn't one.
-fn under_any(p: &Path, dirs: &[PathBuf]) -> bool {
+fn resolve_under_any(p: &Path, dirs: &[PathBuf]) -> Option<PathBuf> {
     let norm = fsutil::normalize(&fsutil::absolute(p));
-    let Some(parent) = norm.parent().filter(|_| norm.file_name().is_some()) else {
-        return false;
-    };
+    let (parent, name) = (norm.parent()?, norm.file_name()?);
     let parent_real = fsutil::resolve(parent);
     if !dirs.iter().any(|dir| parent_real.starts_with(fsutil::resolve(dir))) {
-        return false;
+        return None;
     }
-    let is_link = std::fs::symlink_metadata(&norm).is_ok_and(|m| m.file_type().is_symlink());
-    !is_link || links_to_skill_or_nothing(&norm)
+    let resolved = parent_real.join(name);
+    let is_link = std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link && !links_to_skill_or_nothing(&resolved) {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Validate a file destination `p` against allowed exact file paths (`exact_files`) and
+/// allowed directories (`dirs`), checking resolved parents and `anchors` (`root`, `cwd`,
+/// `home`) so neither `..` nor a symlinked parent/directory/leaf can escape. Returns the
+/// validated, parent-resolved path.
+fn validated_file_dest(p: &Path, exact_files: &[PathBuf], dirs: &[PathBuf], anchors: &[PathBuf], allow_nested: bool) -> Option<PathBuf> {
+    let norm = fsutil::normalize(&fsutil::absolute(p));
+    let (parent, name) = (norm.parent()?, norm.file_name()?);
+    let parent_real = fsutil::resolve(parent);
+    let resolved = parent_real.join(name);
+    let within_anchor = |cand: &Path, real_parent: &Path| -> bool {
+        let cand_norm = fsutil::normalize(&fsutil::absolute(cand));
+        let mut matched_anchor = false;
+        for a in anchors {
+            let a_norm = fsutil::normalize(&fsutil::absolute(a));
+            if cand_norm.starts_with(&a_norm) {
+                matched_anchor = true;
+                if fsutil::within(a, real_parent) {
+                    return true;
+                }
+            }
+        }
+        !matched_anchor
+    };
+    let is_link = std::fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink());
+    let exact_ok = exact_files.iter().any(|f| {
+        let f_norm = fsutil::normalize(&fsutil::absolute(f));
+        let Some((fp, fn_)) = f_norm.parent().zip(f_norm.file_name()) else { return false };
+        let fp_real = fsutil::resolve(fp);
+        norm == f_norm
+            && parent_real == fp_real
+            && name == fn_
+            && within_anchor(f, &parent_real)
+            && (!is_link || fsutil::within(&fp_real, &resolved))
+    });
+    let dir_ok = dirs.iter().any(|d| {
+        let d_real = fsutil::resolve(d);
+        let parent_ok = if allow_nested {
+            parent_real.starts_with(&d_real) && fsutil::within(d, &parent_real)
+        } else {
+            parent_real == d_real
+        };
+        parent_ok && within_anchor(d, &parent_real) && (!is_link || fsutil::within(d, &resolved))
+    });
+    (exact_ok || dir_ok).then_some(resolved)
+}
+
+/// Shell snippet that verifies `file_expr` (already quoted or a shell variable like `"$t"`)
+/// against `sha`, supporting both `shasum` (macOS) and `sha256sum` (Linux).
+fn sha256_check_cmd(sha: &str, file_expr: &str) -> String {
+    let q_sha = fsutil::shell_quote(sha);
+    format!("printf '%s  %s\\n' {q_sha} {file_expr} | (command -v shasum >/dev/null && shasum -a 256 -c - || sha256sum -c -)")
 }
 
 /// Whether the symlink `link` leads to a skill directory, or to nothing at all.
@@ -711,24 +792,48 @@ fn install_step(id: String, kind: &str, what: &str, version: Option<&str>, sourc
                 .or_else(|| profile_install.iter().find(|m| m.method == method));
             let mut before: Vec<String> = Vec::new();
             let mut after: Option<String> = None;
+            let mut verified_script = false;
             if let Some(e) = entry {
-                if a[0] == "sh" && a.len() == 3 {
-                    for art in &e.artifacts {
-                        let url = art.url.replace("{version}", &version.map(fsutil::shell_quote).unwrap_or_default());
-                        before.push(format!("t=$(mktemp) && curl -fsSL {url} -o \"$t\" && printf '%s  %s\\n' '{}' \"$t\" | shasum -a 256 -c - && rm -f \"$t\"", art.sha256));
+                if a[0] == "sh" && a.len() == 3 && !e.artifacts.is_empty() {
+                    let inner = a[2].clone();
+                    let piped_shell = (e.artifacts.len() == 1)
+                        .then(|| {
+                            let (lhs, rhs) = inner.split_once('|')?;
+                            let l = lhs.trim_start();
+                            let r = rhs.trim();
+                            let fetches = l.starts_with("curl ") || l.starts_with("wget ");
+                            let runs_sh = r == "sh" || r.starts_with("sh ") || r == "bash" || r.starts_with("bash ");
+                            (fetches && runs_sh).then(|| r.to_string())
+                        })
+                        .flatten();
+                    if let Some(shell_rhs) = piped_shell {
+                        let art = &e.artifacts[0];
+                        let url = fsutil::shell_quote(&art.url.replace("{version}", version.unwrap_or_default()));
+                        let check = sha256_check_cmd(&art.sha256, "\"$t\"");
+                        before.push(format!("t=$(mktemp) && trap 'rm -f \"$t\"' EXIT && curl -fsSL {url} -o \"$t\" && {check} && {shell_rhs} < \"$t\""));
+                        verified_script = true;
+                    } else {
+                        for art in &e.artifacts {
+                            let url = fsutil::shell_quote(&art.url.replace("{version}", version.unwrap_or_default()));
+                            let check = sha256_check_cmd(&art.sha256, "\"$t\"");
+                            before.push(format!("t=$(mktemp) && curl -fsSL {url} -o \"$t\" && {check} && rm -f \"$t\""));
+                        }
                     }
                 }
                 if let (Some(sha), Some(b)) = (&e.sha256, bin) {
-                    after = Some(format!("printf '%s  %s\\n' '{sha}' \"$(command -v {b})\" | shasum -a 256 -c -"));
+                    let qb = fsutil::shell_quote(b);
+                    after = Some(sha256_check_cmd(sha, &format!("\"$(command -v {qb})\"")));
                 }
             }
             if !before.is_empty() || after.is_some() {
                 let inner = if a[0] == "sh" && a.len() == 3 { a[2].clone() } else { shell_join(a) };
                 let mut cmd = before.join(" && ");
-                if !cmd.is_empty() {
-                    cmd.push_str(" && ");
+                if !verified_script {
+                    if !cmd.is_empty() {
+                        cmd.push_str(" && ");
+                    }
+                    cmd.push_str(&inner);
                 }
-                cmd.push_str(&inner);
                 if let Some(s) = after {
                     cmd.push_str(" && ");
                     cmd.push_str(&s);
@@ -846,17 +951,23 @@ fn env_steps(lock: &Lockfile, opts: &SyncOptions, ctx: &Ctx) -> Vec<Step> {
         let id = format!("env:binary:{}", b.path);
         let title = format!("Install binary {}", b.path);
         let ok = std::fs::read(&b.path).map(|d| crate::hash::same_digest(&crate::hash::sha256_bytes(&d), &b.sha256)).unwrap_or(false);
-        let cmd = format!("curl -fsSL {} -o {}.tmp && echo '{}  {}.tmp' | shasum -a 256 -c - && install {}.tmp {}", b.url, b.path, b.sha256, b.path, b.path, b.path);
+        let q_url = fsutil::shell_quote(&b.url);
+        let q_path = fsutil::shell_quote(&b.path);
+        let tmp_path = format!("{}.tmp", b.path);
+        let q_tmp = fsutil::shell_quote(&tmp_path);
+        let check_tmp = sha256_check_cmd(&b.sha256, &q_tmp);
+        let check_dst = sha256_check_cmd(&b.sha256, &q_path);
+        let cmd = format!("curl -fsSL {q_url} -o {q_tmp} && {check_tmp} && install {q_tmp} {q_path}");
         steps.push(Step {
             id, kind: "package".into(), title,
             status: if ok { "satisfied" } else { "manual" }.into(),
             reason: if ok {
                 "matches the lock".into()
             } else {
-                format!("pinned by sha256 {}…; hlock won't download it to {}; install it by hand, or let the meta harness: `hlock meta run install`", &b.sha256[..12], b.path)
+                format!("pinned by sha256 {}…; hlock won't download it to {}; install it by hand, or let the meta harness: `hlock meta run install`", fsutil::prefix_chars(&b.sha256, 12), b.path)
             },
             command: (!ok).then_some(cmd),
-            verify: Some(format!("echo '{}  {}' | shasum -a 256 -c -", b.sha256, b.path)),
+            verify: Some(check_dst),
             ..Default::default()
         });
     }
@@ -1019,7 +1130,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
             title: if same { what } else if actual.is_some() { format!("Update {what}") } else { format!("Write {what}") },
             status: if same { "satisfied" } else { "auto" }.into(),
             reason: if same { "matches the lock".into() } else if actual.is_some() { "the current file is kept as .hlock-bak".into() } else { String::new() },
-            action: (!same).then(|| Action::WriteConfig { path: target.clone(), vendored, format: c.format.clone(), pointers: c.pointers.clone(), fallback, env_ref }),
+            action: (!same).then(|| Action::WriteConfig { path: target.clone(), vendored, format: c.format.clone(), pointers: c.pointers.clone(), fallback, env_ref, digest: c.digest.clone() }),
             ..Default::default()
         });
     }
@@ -1045,10 +1156,10 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                 dest = w.join(&s.name);
             }
         }
-        if !under_any(&dest, &skill_dirs) {
+        let Some(dest) = resolve_under_any(&dest, &skill_dirs) else {
             steps.push(refused(format!("skill:{}", s.name), "skill", format!("Skill {} → {}", s.name, pretty(&dest, ctx)), format!("{path} is outside {}'s skill directories", profile.name)));
             continue;
-        }
+        };
         locked_skill_dirs.insert(dest.clone());
         let ok = dest.join("SKILL.md").is_file() && Some(skill_digest(&dest, s)) == s.digest;
         let shown = pretty(&dest, ctx);
@@ -1069,7 +1180,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                 Some(from) => {
                     step.status = "auto".into();
                     step.title = format!("Copy skill {} → {shown}", s.name);
-                    step.action = Some(Action::CopyDir { from, to: dest });
+                    step.action = Some(Action::CopyDir { from, to: dest, digest: s.digest.clone() });
                 }
                 None => {
                     step.status = "manual".into();
@@ -1079,8 +1190,8 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
         } else if let Some(src) = s.source.as_deref().and_then(|x| x.strip_prefix("git+")) {
             let (url, commit, sub) = split_git_source(src);
             let has_git = ctx.which("git").is_some();
-            step.title = format!("Fetch skill {} from {url}@{}", s.name, fsutil::prefix_chars(commit, 10));
-            step.command = Some(format!("git clone -- {} <clone> && git -C <clone> checkout {}  # then copy {}", fsutil::shell_quote(url), fsutil::shell_quote(commit), fsutil::shell_quote(sub)));
+            step.title = format!("Fetch skill {} from {}@{}", s.name, crate::pull::strip_credentials(url), fsutil::prefix_chars(commit, 10));
+            step.command = Some(format!("git clone -- {} <clone> && git -C <clone> checkout {}  # then copy {}", fsutil::shell_quote(&crate::pull::strip_credentials(url)), fsutil::shell_quote(commit), fsutil::shell_quote(sub)));
             match git_source_problem(url, commit, sub) {
                 Some(why) => {
                     step.status = "manual".into();
@@ -1090,7 +1201,17 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                 None => {
                     step.status = if has_git { "auto" } else { "manual" }.into();
                     step.reason = if has_git { String::new() } else { "needs git".into() };
-                    step.action = has_git.then(|| Action::GitSkill { url: url.into(), commit: commit.into(), subpath: sub.into(), to: dest, name: s.name.clone(), scripts: s.scripts.clone() });
+                    step.action = has_git.then(|| Action::GitSkill {
+                        url: url.into(),
+                        commit: commit.into(),
+                        subpath: sub.into(),
+                        to: dest,
+                        name: s.name.clone(),
+                        scripts: s.scripts.clone(),
+                        digest: s.digest.clone(),
+                        allow_hidden: opts.allow_hidden.clone(),
+                        allowed: crate::audit::allowed(s.scan.as_deref()),
+                    });
                 }
             }
         } else {
@@ -1103,14 +1224,15 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
         if let Some(w) = &write_dir {
             for d in std::fs::read_dir(w).into_iter().flatten().flatten() {
                 let p = d.path();
-                if p.join("SKILL.md").is_file() && !locked_skill_dirs.contains(&p) {
+                let p_resolved = p.parent().map(fsutil::resolve).map(|pr| pr.join(d.file_name())).unwrap_or_else(|| p.clone());
+                if p.join("SKILL.md").is_file() && !locked_skill_dirs.contains(&p_resolved) {
                     steps.push(Step {
                         id: format!("skill-extra:{}", d.file_name().to_string_lossy()),
                         kind: "skill".into(),
                         title: format!("Remove skill {} (not in the lock)", d.file_name().to_string_lossy()),
                         status: "auto".into(),
                         reason: "--exact; moved aside to .hlock-bak".into(),
-                        action: Some(Action::Remove { path: p }),
+                        action: Some(Action::Remove { path: p_resolved }),
                         ..Default::default()
                     });
                 }
@@ -1120,18 +1242,19 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
 
     // ---- instructions ----
     // where a lock may put an instruction file: exactly where the harness reads them
-    let instruction_files: Vec<PathBuf> = profile.instructions.iter().map(|tpl| fsutil::normalize(&expand(tpl, &root, &t))).collect();
+    let anchors = vec![root.clone(), t.cwd.clone(), t.home.clone()];
+    let instruction_files: Vec<PathBuf> = profile.instructions.iter().map(|tpl| expand(tpl, &root, &t)).collect();
     // and, for a declared instruction file, the harness's rules directory
-    let rules_dir = profile.rules.as_ref().map(|r| fsutil::normalize(&t.cwd.join(&r.dir)));
+    let rules_dirs: Vec<PathBuf> = profile.rules.as_ref().map(|r| t.cwd.join(&r.dir)).into_iter().collect();
     for i in &lock.instructions {
-        let dest = expand(&i.name, &root, &t);
+        let raw_dest = expand(&i.name, &root, &t);
         let id = format!("instructions:{}", i.name);
-        // a declared file, or one the harness reads from its rules directory (a role's file)
-        let in_rules = rules_dir.as_ref().is_some_and(|d| fsutil::normalize(&dest).parent() == Some(d.as_path()));
-        if !instruction_files.contains(&fsutil::normalize(&dest)) && !in_rules {
-            steps.push(refused(id, "instructions", format!("Write {}", pretty(&dest, ctx)), format!("{} isn't a file {} reads instructions from", i.name, profile.name)));
+        // a declared file, or one the harness reads from its rules directory (a role's file),
+        // verified after resolving symlinks so neither `..` nor a symlinked parent can escape
+        let Some(dest) = validated_file_dest(&raw_dest, &instruction_files, &rules_dirs, &anchors, false) else {
+            steps.push(refused(id, "instructions", format!("Write {}", pretty(&raw_dest, ctx)), format!("{} isn't a file {} reads instructions from", i.name, profile.name)));
             continue;
-        }
+        };
         let ok = std::fs::read(&dest).map(|b| Some(crate::hash::sha256_bytes(&b)) == i.digest).unwrap_or(false);
         let mut step = Step { id, kind: "instructions".into(), title: pretty(&dest, ctx), ..Default::default() };
         if ok {
@@ -1148,7 +1271,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                 Some(from) => {
                     step.status = "auto".into();
                     step.title = format!("Write {}", pretty(&dest, ctx));
-                    step.action = Some(Action::CopyFile { from, to: dest });
+                    step.action = Some(Action::CopyFile { from, to: dest, digest: i.digest.clone() });
                 }
                 None => {
                     step.status = "manual".into();
@@ -1165,11 +1288,11 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
 
     // ---- subagents, scripts, middleware: each where the harness reads it ----
     let dirs_of = |spec: Option<&crate::profiles::ComponentDirs>| -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let dirs = spec.map(|s| s.dirs.iter().chain(s.write.iter()).map(|d| fsutil::normalize(&expand(d, &root, &t))).collect()).unwrap_or_default();
-        let files = spec.map(|s| s.files.iter().map(|f| fsutil::normalize(&expand(f, &root, &t))).collect()).unwrap_or_default();
+        let dirs = spec.map(|s| s.dirs.iter().chain(s.write.iter()).map(|d| expand(d, &root, &t)).collect()).unwrap_or_default();
+        let files = spec.map(|s| s.files.iter().map(|f| expand(f, &root, &t)).collect()).unwrap_or_default();
         (dirs, files)
     };
-    let scripts_dir = fsutil::normalize(&t.cwd.join(crate::components::SCRIPTS_DIR));
+    let scripts_dir = t.cwd.join(crate::components::SCRIPTS_DIR);
     let kinds: [(&str, &Vec<crate::lockfile::FileComponent>, (Vec<PathBuf>, Vec<PathBuf>)); 3] = [
         ("subagent", &lock.subagent, dirs_of(profile.subagents.as_ref())),
         ("script", &lock.script, (vec![scripts_dir], Vec::new())),
@@ -1178,13 +1301,12 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
     for (kind, items, (dirs, files)) in kinds {
         for c in items.iter() {
             let id = format!("{kind}:{}", c.name);
-            let dest = fsutil::normalize(&expand(&c.path, &root, &t));
-            let allowed = files.contains(&dest) || dest.parent().is_some_and(|p| dirs.iter().any(|d| d == p) || (kind == "script" && p.starts_with(&dirs[0])));
-            if !allowed {
+            let raw_dest = expand(&c.path, &root, &t);
+            let Some(dest) = validated_file_dest(&raw_dest, &files, &dirs, &anchors, kind == "script") else {
                 let why = if dirs.is_empty() && files.is_empty() { format!("{} has no place for a {kind}", profile.name) } else { format!("{} isn't where {} reads a {kind}", c.path, profile.name) };
-                steps.push(refused(id, kind, format!("Write {}", pretty(&dest, ctx)), why));
+                steps.push(refused(id, kind, format!("Write {}", pretty(&raw_dest, ctx)), why));
                 continue;
-            }
+            };
             let ok = std::fs::read(&dest).map(|b| Some(crate::hash::sha256_bytes(&b)) == c.digest).unwrap_or(false);
             let mut step = Step { id, kind: kind.into(), title: pretty(&dest, ctx), ..Default::default() };
             if ok {
@@ -1200,7 +1322,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                     Some(from) => {
                         step.status = "auto".into();
                         step.title = format!("Write {}", pretty(&dest, ctx));
-                        step.action = Some(Action::CopyFile { from, to: dest });
+                        step.action = Some(Action::CopyFile { from, to: dest, digest: c.digest.clone() });
                     }
                     None => {
                         step.status = "manual".into();
@@ -1295,7 +1417,7 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
                             }
                             None => {
                                 step.status = "auto".into();
-                                step.action = Some(Action::CopyDir { from, to: dest });
+                                step.action = Some(Action::CopyDir { from, to: dest, digest: s.digest.clone() });
                             }
                         }
                     }
@@ -1383,9 +1505,12 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
         });
     }
 
+    // ---- declared environment: the system and CLI tools the agent needs, installed for real ----
+    steps.extend(env_steps(lock, opts, ctx));
+
     // ---- policy: a denied source, server, provider or harness stops the sync ----
     let policy = crate::policy::Policy::for_lock(lock_path, ctx)?;
-    notes.extend(policy.enforce(policy.check_lock(lock), &pretty(lock_path, ctx))?);
+    notes.extend(policy.enforce(policy.check_lock_in(lock, &lock_dir), &pretty(lock_path, ctx))?);
 
     // ---- executables: nothing that runs is installed until it's trusted here ----
     let store = crate::trust::TrustStore::load(ctx)?;
@@ -1410,9 +1535,6 @@ pub fn plan(lock: &Lockfile, lock_path: &Path, reg: &Registry, ctx: &Ctx, opts: 
         st.action = None;
         st.reason = if denied { format!("you denied {} on this machine (hlock trust to change that)", what.join(", ")) } else { format!("⚑ runs {}, not yet trusted: approve with hlock trust, or sync --trust", what.join(", ")) };
     }
-
-    // ---- declared environment: the system and CLI tools the agent needs, installed for real ----
-    steps.extend(env_steps(lock, opts, ctx));
 
     // ---- desktop apps: their own config is written only with --apps, and not while they run ----
     let (apps, reload) = gate_apps(&mut steps, profile, mode == "home", reg, ctx, opts);
@@ -1841,6 +1963,9 @@ fn native_step(n: &Native, profile: &HarnessProfile, t: &Ctx, root: &Path, env: 
             }
             let src = n.source.as_deref().unwrap_or("");
             let arg = src.strip_prefix("github:").or_else(|| src.strip_prefix("git+")).or_else(|| src.strip_prefix("path:")).unwrap_or(src).to_string();
+            if arg.is_empty() || arg.starts_with('-') || arg.chars().any(char::is_control) {
+                return Some(refused(s.id, "plugin", format!("Add Claude Code marketplace {}", n.name), format!("{arg:?} isn't a marketplace source hlock passes to an installer")));
+            }
             let argv = vec![bin.clone(), "plugin".into(), "marketplace".into(), "add".into(), arg];
             s.title = format!("Add Claude Code marketplace {}", n.name);
             s.command = Some(shell_join(&argv));
@@ -2001,18 +2126,25 @@ fn runtime_steps(rt: &Runtime, used: &BTreeSet<(String, String)>, reg: &Registry
 // Running steps
 // --------------------------------------------------------------------------- //
 
+fn backup_path(path: &Path) -> PathBuf {
+    let first = PathBuf::from(format!("{}.hlock-bak", path.display()));
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for i in 1u64.. {
+        let cand = PathBuf::from(format!("{}.hlock-bak.{i}", path.display()));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 fn backup(path: &Path) -> Result<Option<PathBuf>> {
     if std::fs::symlink_metadata(path).is_err() {
         return Ok(None);
     }
-    let bak = PathBuf::from(format!("{}.hlock-bak", path.display()));
-    if let Ok(meta) = std::fs::symlink_metadata(&bak) {
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&bak)?;
-        } else {
-            std::fs::remove_file(&bak)?;
-        }
-    }
+    let bak = backup_path(path);
     std::fs::rename(path, &bak)?;
     Ok(Some(bak))
 }
@@ -2058,15 +2190,22 @@ impl Drop for TempDir {
     }
 }
 
-/// Run git with the context's environment, never prompting, and fail on a non-zero exit.
+/// Run git with the context's environment, never prompting, restricted to https/ssh,
+/// and fail on a non-zero exit with any credentials in stderr redacted.
 fn git(git: &Path, args: &[&str], ctx: &Ctx) -> Result<String> {
     let mut cmd = std::process::Command::new(git);
-    cmd.args(args).current_dir(&ctx.cwd).env_clear().envs(&ctx.env).env("GIT_TERMINAL_PROMPT", "0").stdin(std::process::Stdio::null());
+    cmd.args(args)
+        .current_dir(&ctx.cwd)
+        .env_clear()
+        .envs(&ctx.env)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "https:ssh")
+        .stdin(std::process::Stdio::null());
     let out = process::run(cmd, &Limits::timeout(Duration::from_secs(600))).map_err(|e| Error::Profile(format!("cannot run git: {e}")))?;
     if out.success {
         Ok(out.stdout_text())
     } else {
-        let why = if out.timed_out { "timed out".to_string() } else { out.stderr_text().trim().lines().last().unwrap_or("failed").to_string() };
+        let why = if out.timed_out { "timed out".to_string() } else { crate::pull::redact_urls(out.stderr_text().trim().lines().last().unwrap_or("failed")) };
         Err(Error::Profile(format!("git {} failed: {why}", args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""))))
     }
 }
@@ -2075,20 +2214,27 @@ fn git(git: &Path, args: &[&str], ctx: &Ctx) -> Result<String> {
 pub fn run_step(step: &Step, ctx: &Ctx) -> Result<String> {
     let Some(action) = &step.action else { return Ok("nothing to do".into()) };
     match action {
-        Action::WriteConfig { path, vendored, format, pointers, fallback, env_ref } => {
+        Action::WriteConfig { path, vendored, format, pointers, fallback, env_ref, digest } => {
+            if let Some(want) = digest {
+                let src_fmt = if pointers.is_empty() { if format == "jsonc" { "json" } else { format.as_str() } } else { "json" };
+                let raw = read_config(vendored, src_fmt)?.ok_or_else(|| Error::Lockfile(format!("vendored file missing: {}", vendored.display())))?;
+                if &crate::hash::content_hash(&raw) != want {
+                    return Err(Error::Audit(format!("vendored config {} changed since planning (digest mismatch)", vendored.display())));
+                }
+            }
             let resolve = resolver(ctx);
             let d = desired_config(vendored, format, pointers, path, fallback.as_deref(), &resolve, env_ref.as_deref())?;
             let missing = d.missing;
             let fmt = if format == "jsonc" { "json" } else { format.as_str() };
             let text = render_config(&d.doc, fmt).map_err(Error::Profile)?;
-            let b = PathBuf::from(format!("{}.hlock-bak", path.display()));
             if env_ref.is_some() {
                 // an isolated root is restored from the lock; a backup would only keep old values on disk
+                let b = PathBuf::from(format!("{}.hlock-bak", path.display()));
                 let _ = std::fs::remove_file(&b);
             }
             // the old file may hold secrets: its backup is the owner's only, from the start
             let bak = if env_ref.is_none() && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-                fsutil::clear_symlink(&b)?;
+                let b = backup_path(path);
                 fsutil::copy_private(path, &b)?;
                 Some(b)
             } else {
@@ -2108,9 +2254,12 @@ pub fn run_step(step: &Step, ctx: &Ctx) -> Result<String> {
             }
             Ok(msg)
         }
-        Action::CopyDir { from, to } => {
+        Action::CopyDir { from, to, digest } => {
             if !std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()) {
                 return Err(Error::Lockfile(format!("vendored copy missing: {}", from.display())));
+            }
+            if let Some(why) = tampered(from, digest.as_ref()) {
+                return Err(Error::Audit(why));
             }
             let bak = backup(to)?;
             copy_tree(from, to)?;
@@ -2119,37 +2268,52 @@ pub fn run_step(step: &Step, ctx: &Ctx) -> Result<String> {
                 None => format!("copied to {}", to.display()),
             })
         }
-        Action::CopyFile { from, to } => {
+        Action::CopyFile { from, to, digest } => {
             let data = fsutil::read_regular(from, MAX_INSTRUCTIONS).map_err(|e| Error::Lockfile(format!("vendored copy {}: {e}", from.display())))?;
+            if let Some(want) = digest {
+                if &crate::hash::sha256_bytes(&data) != want {
+                    return Err(Error::Audit(format!("vendored file {} changed since planning (digest mismatch)", from.display())));
+                }
+            }
             if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file()) {
-                let b = PathBuf::from(format!("{}.hlock-bak", to.display()));
-                fsutil::clear_symlink(&b)?;
+                let b = backup_path(to);
                 std::fs::copy(to, &b)?;
             }
             fsutil::write_atomic(to, data)?;
             Ok(format!("wrote {}", to.display()))
         }
-        Action::GitSkill { url, commit, subpath, to, name, scripts } => {
+        Action::GitSkill { url, commit, subpath, to, name, scripts, digest, allow_hidden, allowed } => {
             if let Some(why) = git_source_problem(url, commit, subpath) {
                 return Err(Error::Lockfile(why));
             }
+            let safe_url = crate::pull::strip_credentials(url);
             let bin = ctx.which("git").ok_or_else(|| Error::Profile("git isn't on PATH".into()))?;
             let tmp = TempDir::new("skill")?;
             let clone = tmp.0.join("repo");
             let clone_s = clone.to_string_lossy().into_owned();
-            git(&bin, &["-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "clone", "--quiet", "--", url, &clone_s], ctx)?;
-            git(&bin, &["-C", &clone_s, "checkout", "--quiet", "--detach", commit, "--"], ctx)?;
+            git(&bin, &["-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "-c", "core.symlinks=false", "clone", "--quiet", "--", url, &clone_s], ctx)?;
+            git(&bin, &["-c", "core.symlinks=false", "-C", &clone_s, "checkout", "--quiet", "--detach", commit, "--"], ctx)?;
             // a full hash names exactly one commit: check that's what was checked out
             if matches!(commit.len(), 40 | 64) && commit.chars().all(|c| c.is_ascii_hexdigit()) {
                 let head = git(&bin, &["-C", &clone_s, "rev-parse", "HEAD"], ctx)?;
                 if !head.trim().eq_ignore_ascii_case(commit) {
-                    return Err(Error::Profile(format!("{url}: checked out {} instead of {commit}", head.trim())));
+                    return Err(Error::Profile(format!("{safe_url}: checked out {} instead of {commit}", head.trim())));
                 }
             }
             let src = if subpath.is_empty() { clone.clone() } else { clone.join(subpath) };
             let is_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
             if !is_dir || !fsutil::within(&clone, &src) || !std::fs::symlink_metadata(src.join("SKILL.md")).is_ok_and(|m| m.is_file()) {
-                return Err(Error::Profile(format!("{url}@{commit} has no skill at {subpath}")));
+                return Err(Error::Profile(format!("{safe_url}@{commit} has no skill at {subpath}")));
+            }
+            if let Some(want) = digest {
+                let got = crate::capture::tree_digest(&src);
+                if &got != want {
+                    return Err(Error::Audit(format!("skill {name} from {safe_url}@{commit} has digest {got}, not the {want} pinned in the lock")));
+                }
+            }
+            if !allowed {
+                let findings = crate::scan::scan_path(&src, &pretty(to, ctx));
+                crate::audit::blocking(&findings, allow_hidden, &format!("skill {name}"))?;
             }
             if let Some(why) = crate::trust::unlisted_scripts(name, scripts.as_ref(), &src) {
                 return Err(Error::Audit(why));
@@ -2257,28 +2421,32 @@ pub fn rehydrate_skill(plan: &Plan, lock_name: &str) -> String {
         s.push_str(&format!("## Steps\n\nNothing is missing. Run `{check_cmd}` to confirm.\n"));
         return s;
     }
+    let md_code = |s: &str| {
+        let s = one_line(s);
+        if s.contains('`') { format!("`` {s} ``") } else { format!("`{s}`") }
+    };
     s.push_str("## Steps\n\n");
     for (i, st) in pending.iter().enumerate() {
-        s.push_str(&format!("{}. **{}**", i + 1, st.title));
+        s.push_str(&format!("{}. **{}**", i + 1, one_line(&st.title)));
         if st.status == "auto" {
             s.push_str(&format!(" (`{sync_cmd}` does this)"));
         }
         s.push('\n');
         if !st.reason.is_empty() {
-            s.push_str(&format!("   - Why: {}\n", st.reason));
+            s.push_str(&format!("   - Why: {}\n", one_line(&st.reason)));
         }
         if let Some(c) = &st.command {
-            s.push_str(&format!("   - Run: `{c}`\n"));
+            s.push_str(&format!("   - Run: {}\n", md_code(c)));
         }
         if let Some(v) = &st.verify {
-            s.push_str(&format!("   - Check: `{v}`\n"));
+            s.push_str(&format!("   - Check: {}\n", md_code(v)));
         }
     }
     let optional: Vec<&Step> = plan.steps.iter().filter(|st| st.status != "satisfied" && st.optional).collect();
     if !optional.is_empty() {
         s.push_str("\n## Optional\n\n");
         for st in optional {
-            s.push_str(&format!("- {}{}\n", st.title, st.command.as_ref().map(|c| format!(": `{c}`")).unwrap_or_default()));
+            s.push_str(&format!("- {}{}\n", one_line(&st.title), st.command.as_ref().map(|c| format!(": {}", md_code(c))).unwrap_or_default()));
         }
     }
     s.push_str(&format!("\n## Finish\n\n1. Run `{sync_cmd}` and confirm it reports no remaining steps.\n2. Run `{check_cmd}`.\n"));
@@ -2309,11 +2477,11 @@ pub fn dockerfile_on(plan: &Plan, lock: &Lockfile, profile: &HarnessProfile, bas
             d.push_str("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git python3 $(command -v node >/dev/null || echo nodejs npm) && rm -rf /var/lib/apt/lists/*\n");
         }
         None => {
-            d.push_str("FROM node:22-bookworm\n");
+            d.push_str("FROM node:22.14-bookworm\n");
             d.push_str("RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git python3 && rm -rf /var/lib/apt/lists/*\n");
         }
     }
-    d.push_str("RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh\n");
+    d.push_str("COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /uvx /usr/local/bin/\n");
     let version = lock.harness.version.as_deref();
     let (method, package) = lock.harness.source.as_deref().map(parse_source).unwrap_or_default();
     // Linux has no Homebrew casks: prefer the recorded method, else the profile's npm/script/pip method.
@@ -2378,7 +2546,7 @@ pub fn dockerfile_on(plan: &Plan, lock: &Lockfile, profile: &HarnessProfile, bas
     }
     // OpenShell runs the image as uid 1000 and needs its WORKDIR writable by it
     d.push_str("RUN mkdir -p /workspace && chown 1000:1000 /workspace\nWORKDIR /workspace\nENTRYPOINT [\"/usr/local/bin/hlock-entrypoint\"]\n");
-    let bin = profile.binaries.first().cloned().unwrap_or_else(|| "bash".into());
+    let bin = one_line(&profile.binaries.first().cloned().unwrap_or_else(|| "bash".into())).replace('"', "");
     d.push_str(&format!("CMD [\"{bin}\"]\n"));
 
     let entry = r#"#!/bin/sh
@@ -2809,9 +2977,10 @@ mod tests {
         let Some(Action::Run { argv, .. }) = s.action.as_ref() else { panic!("{:?}", s) };
         assert_eq!(&argv[0], "sh");
         let cmd = &argv[2];
-        assert!(cmd.starts_with("t=$(mktemp) && curl -fsSL https://x/releases/x-1.2.tar.gz -o"), "{cmd}");
-        assert!(cmd.contains(&format!("printf '%s  %s\\n' '{hex}' \"$t\" | shasum -a 256 -c -")), "{cmd}");
-        assert!(cmd.ends_with("| bash -s 1.2"), "{cmd}"); // the script runs only after the digest checks
+        assert!(cmd.starts_with("t=$(mktemp) && trap 'rm -f \"$t\"' EXIT && curl -fsSL https://x/releases/x-1.2.tar.gz -o \"$t\""), "{cmd}");
+        assert!(cmd.contains(&format!("printf '%s  %s\\n' {hex} \"$t\" | (command -v shasum >/dev/null && shasum -a 256 -c - || sha256sum -c -)")), "{cmd}");
+        assert!(cmd.ends_with("&& bash -s 1.2 < \"$t\""), "must execute verified temp file directly instead of re-fetching curl | bash: {cmd}");
+        assert!(!cmd.contains("install.sh"), "must not re-fetch install.sh: {cmd}");
         assert!(s.status == "auto", "{s:?}");
         // the method's sha256: the installed binary's digest is checked as the install finishes
         let methods2 = vec![crate::profiles::InstallMethod { method: "npm".into(), package: Some("@o/x".into()), sha256: Some(hex.clone()), ..Default::default() }];
@@ -2819,7 +2988,7 @@ mod tests {
         let Some(Action::Run { argv: argv2, .. }) = s2.action.as_ref() else { panic!("{:?}", s2) };
         let cmd2 = &argv2[2];
         assert!(cmd2.starts_with("npm install -g @o/x@1.2 && "), "{cmd2}");
-        assert!(cmd2.ends_with(&format!("printf '%s  %s\\n' '{hex}' \"$(command -v x)\" | shasum -a 256 -c -")), "{cmd2}");
+        assert!(cmd2.ends_with(&format!("printf '%s  %s\\n' {hex} \"$(command -v x)\" | (command -v shasum >/dev/null && shasum -a 256 -c - || sha256sum -c -)")), "{cmd2}");
         // no digest declared: the command is untouched (npm isn't on the test's PATH, so
         // this step is manual — what matters is that nothing was wrapped around it)
         let plain = vec![crate::profiles::InstallMethod { method: "npm".into(), package: Some("@o/x".into()), ..Default::default() }];
@@ -2830,7 +2999,7 @@ mod tests {
 
     #[test]
     fn a_pinned_digest_that_no_longer_matches_is_reported() {
-        let (dir, ctx) = sandbox("digest-plan");
+        let (dir, _) = sandbox("digest-plan");
         // a fake claude on PATH that reports its version
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -2882,9 +3051,9 @@ mod tests {
         assert!(run(&["sh", "-c", "exit 3"], &ctx).unwrap_err().to_string().contains("exited with 3"));
         // a git source that's an option is refused before git runs
         let to = dir.join("skill");
-        let st = Step { action: Some(Action::GitSkill { url: "--upload-pack=touch X".into(), commit: "abc".into(), subpath: String::new(), to, name: "s".into(), scripts: None }), ..Default::default() };
+        let st = Step { action: Some(Action::GitSkill { url: "--upload-pack=touch X".into(), commit: "abc".into(), subpath: String::new(), to, name: "s".into(), scripts: None, digest: None, allow_hidden: Vec::new(), allowed: false }), ..Default::default() };
         assert!(run_step(&st, &ctx).is_err() && !ctx.cwd.join("X").exists());
-        let st = Step { action: Some(Action::GitSkill { url: "https://h.example/r".into(), commit: "abc".into(), subpath: "/etc".into(), to: dir.join("s2"), name: "s".into(), scripts: None }), ..Default::default() };
+        let st = Step { action: Some(Action::GitSkill { url: "https://h.example/r".into(), commit: "abc".into(), subpath: "/etc".into(), to: dir.join("s2"), name: "s".into(), scripts: None, digest: None, allow_hidden: Vec::new(), allowed: false }), ..Default::default() };
         assert!(run_step(&st, &ctx).unwrap_err().to_string().contains("isn't relative"));
     }
 
@@ -2898,7 +3067,7 @@ mod tests {
         let target = dir.join("settings.json");
         std::fs::write(&target, "{\"apiKey\": \"old\"}").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let st = Step { action: Some(Action::WriteConfig { path: target.clone(), vendored: dir.join("v.json"), format: "json".into(), pointers: vec![], fallback: None, env_ref: None }), ..Default::default() };
+        let st = Step { action: Some(Action::WriteConfig { path: target.clone(), vendored: dir.join("v.json"), format: "json".into(), pointers: vec![], fallback: None, env_ref: None, digest: None }), ..Default::default() };
         run_step(&st, &ctx).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&target), 0o600);
@@ -3144,5 +3313,159 @@ fn a_macos_install_on_linux_falls_back_to_the_native_installer() {
         let (t, _, iso) = target_ctx(opencode, &ctx, &SyncOptions { prefix: Some(dir.join("env")), ..Default::default() });
         assert_eq!(t.var("XDG_CONFIG_HOME"), iso.get("XDG_CONFIG_HOME").map(String::as_str));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_steps_are_trust_gated_quoted_and_utf8_safe() {
+        let (dir, mut ctx) = sandbox("env-trust");
+        ctx.env.insert("HLOCK_OS".into(), "linux".into());
+        let bindir = dir.join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        for name in ["npm", "python3"] {
+            let p = bindir.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        ctx.path = vec![bindir];
+        let environment = crate::manifest::Environment {
+            pip: vec!["ruff".into()],
+            binaries: vec![crate::manifest::Binary {
+                url: "https://h.example/tool".into(),
+                // non-ASCII sha256 must not panic when slicing prefix
+                sha256: "éééééééééééééééé".into(),
+                path: "/usr/local/bin/tool".into(),
+            }],
+            ..Default::default()
+        };
+        let lock = Lockfile { harness: Harness { name: "claude-code".into(), ..Default::default() }, environment, ..Default::default() };
+        let reg = Registry::builtin();
+        let path = ctx.cwd.join("harness.lock");
+        // without --trust, env:pip:ruff is blocked by the trust gate even with --install
+        let p = plan(&lock, &path, &reg, &ctx, &SyncOptions { install: true, ..Default::default() }).unwrap();
+        let pip = step(&p, "env:pip:ruff");
+        assert!(pip.status == "manual" && pip.action.is_none() && pip.reason.contains("not yet trusted"), "{pip:?}");
+        let bin = step(&p, "env:binary:/usr/local/bin/tool");
+        assert!(bin.command.as_deref().is_some_and(|c| c.contains("sha256sum -c -")), "{bin:?}");
+        assert!(bin.verify.as_deref().is_some_and(|v| v.contains("sha256sum -c -")), "{bin:?}");
+        // with --trust, env:pip:ruff becomes auto
+        let p = plan(&lock, &path, &reg, &ctx, &SyncOptions { install: true, trust: true, ..Default::default() }).unwrap();
+        assert_eq!(step(&p, "env:pip:ruff").status, "auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marketplace_leading_dash_after_prefix_is_refused_and_trust_gated() {
+        let (dir, mut ctx) = sandbox("marketplace-m7");
+        let bindir = dir.join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        std::fs::write(bindir.join("claude"), "#!/bin/sh\n").unwrap();
+        ctx.path = vec![bindir];
+        let reg = Registry::builtin();
+        let path = ctx.cwd.join("harness.lock");
+
+        // leading '-' after stripping `github:` / `git+` / `path:` must be refused
+        for bad_src in ["github:--evil", "git+-x", "path:--opt"] {
+            let lock = Lockfile {
+                harness: Harness { name: "claude-code".into(), ..Default::default() },
+                native: vec![Native { kind: "claude-code.marketplace".into(), name: "m".into(), source: Some(bad_src.into()), ..Default::default() }],
+                ..Default::default()
+            };
+            let p = plan(&lock, &path, &reg, &ctx, &SyncOptions { trust: true, ..Default::default() }).unwrap();
+            let s = step(&p, "claude-code.marketplace:m");
+            assert!(s.status == "manual" && s.action.is_none() && s.reason.contains("isn't a marketplace source"), "{bad_src}: {s:?}");
+        }
+        // a valid marketplace must be trust-gated when not yet approved
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            native: vec![Native { kind: "claude-code.marketplace".into(), name: "acme".into(), source: Some("github:acme/market".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let p = plan(&lock, &path, &reg, &ctx, &SyncOptions::default()).unwrap();
+        let s = step(&p, "claude-code.marketplace:acme");
+        assert!(s.status == "manual" && s.action.is_none() && s.reason.contains("not yet trusted"), "{s:?}");
+        let p = plan(&lock, &path, &reg, &ctx, &SyncOptions { trust: true, ..Default::default() }).unwrap();
+        assert_eq!(step(&p, "claude-code.marketplace:acme").status, "auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_does_not_overwrite_existing_bak_and_run_step_reverifies_digest() {
+        let (dir, ctx) = sandbox("bak-digest");
+        // M12: backup preserves existing .hlock-bak by using .hlock-bak.1, .hlock-bak.2, ...
+        let f = dir.join("item.txt");
+        std::fs::write(&f, "v1").unwrap();
+        let b1 = backup(&f).unwrap().unwrap();
+        assert_eq!(b1, dir.join("item.txt.hlock-bak"));
+        std::fs::write(&f, "v2").unwrap();
+        let b2 = backup(&f).unwrap().unwrap();
+        assert_eq!(b2, dir.join("item.txt.hlock-bak.1"));
+        assert_eq!(std::fs::read_to_string(&b1).unwrap(), "v1");
+        assert_eq!(std::fs::read_to_string(&b2).unwrap(), "v2");
+
+        // M6: CopyFile, CopyDir, WriteConfig re-verify digest before writing
+        let src = dir.join("src.md");
+        std::fs::write(&src, "good").unwrap();
+        let want = crate::hash::sha256_bytes(b"good");
+        std::fs::write(&src, "tampered").unwrap();
+        let st = Step { action: Some(Action::CopyFile { from: src, to: dir.join("out.md"), digest: Some(want) }), ..Default::default() };
+        assert!(run_step(&st, &ctx).unwrap_err().to_string().contains("digest mismatch"));
+
+        let sdir = dir.join("skill_src");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("SKILL.md"), "good").unwrap();
+        let d_want = tree_digest(&sdir);
+        std::fs::write(sdir.join("SKILL.md"), "tampered").unwrap();
+        let st = Step { action: Some(Action::CopyDir { from: sdir, to: dir.join("skill_out"), digest: Some(d_want) }), ..Default::default() };
+        assert!(run_step(&st, &ctx).unwrap_err().to_string().contains("edited after it was pinned"));
+
+        let cfg_src = dir.join("cfg.json");
+        std::fs::write(&cfg_src, r#"{"a":1}"#).unwrap();
+        let c_want = crate::hash::content_hash(&json!({"a": 1}));
+        std::fs::write(&cfg_src, r#"{"a":2}"#).unwrap();
+        let st = Step { action: Some(Action::WriteConfig { path: dir.join("cfg_out.json"), vendored: cfg_src, format: "json".into(), pointers: vec![], fallback: None, env_ref: None, digest: Some(c_want) }), ..Default::default() };
+        assert!(run_step(&st, &ctx).unwrap_err().to_string().contains("digest mismatch"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_instruction_and_script_dirs_are_refused() {
+        let (dir, ctx) = sandbox("symlink-dest");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(ctx.cwd.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctx.cwd.join(".claude/rules")).unwrap();
+        std::fs::create_dir_all(ctx.cwd.join(".hlock")).unwrap();
+        std::os::unix::fs::symlink(&outside, ctx.cwd.join(".hlock/scripts")).unwrap();
+        vendor(&ctx, ".hlock/vendor/rule.md", "rule\n");
+        vendor(&ctx, ".hlock/vendor/s.sh", "echo ok\n");
+        let lock = Lockfile {
+            harness: Harness { name: "claude-code".into(), ..Default::default() },
+            instructions: vec![Instructions { name: ".claude/rules/evil.md".into(), scope: "project".into(), vendored: Some(".hlock/vendor/rule.md".into()), ..Default::default() }],
+            script: vec![crate::lockfile::FileComponent { name: "s.sh".into(), path: ".hlock/scripts/s.sh".into(), scope: "project".into(), vendored: Some(".hlock/vendor/s.sh".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let reg = Registry::builtin();
+        let p = plan(&lock, &ctx.cwd.join("harness.lock"), &reg, &ctx, &SyncOptions { in_place: true, trust: true, ..Default::default() }).unwrap();
+        assert_eq!(step(&p, "instructions:.claude/rules/evil.md").status, "manual");
+        assert!(step(&p, "instructions:.claude/rules/evil.md").action.is_none());
+        assert_eq!(step(&p, "script:s.sh").status, "manual");
+        assert!(step(&p, "script:s.sh").action.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dockerfile_pins_base_and_uv_without_curl_pipe_sh() {
+        let reg = Registry::builtin();
+        let profile = reg.harness("claude-code").unwrap();
+        let lock = Lockfile { harness: Harness { name: "claude-code".into(), version: Some("2.1.0".into()), ..Default::default() }, ..Default::default() };
+        let (d, _) = dockerfile(&Plan { harness_name: "Claude Code".into(), version: Some("2.1.0".into()), ..Default::default() }, &lock, profile);
+        assert!(d.contains("FROM node:22.14-bookworm\n"), "{d}");
+        assert!(d.contains("COPY --from=ghcr.io/astral-sh/uv:"), "{d}");
+        assert!(!d.contains("astral.sh/uv/install.sh"), "{d}");
     }
 }

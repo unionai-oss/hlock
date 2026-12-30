@@ -225,6 +225,185 @@ fn problem(check: &str, severity: &str, file: &str, rule: &str, message: String)
     Problem { check: check.into(), severity: severity.into(), file: file.into(), rule: rule.into(), message }
 }
 
+fn is_env_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_exact_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    if let Some(inner) = t.strip_prefix("${").and_then(|r| r.strip_suffix('}')) {
+        return is_env_var_name(inner);
+    }
+    if let Some(inner) = t.strip_prefix("{env:").and_then(|r| r.strip_suffix('}')) {
+        return is_env_var_name(inner);
+    }
+    if let Some(inner) = t.strip_prefix("env:") {
+        return is_env_var_name(inner);
+    }
+    if let Some(inner) = t.strip_prefix('$') {
+        return is_env_var_name(inner);
+    }
+    false
+}
+
+/// Only exact placeholder forms (`${VAR}`, `$VAR`, `${HLOCK_SECRET_VAR}`, `{env:VAR}`,
+/// `env:VAR`, or an auth scheme followed strictly by an exact placeholder) count as
+/// placeholders — never arbitrary strings that merely contain `HLOCK_SECRET_` or start
+/// with `$` followed by a real secret.
+fn is_placeholder_value(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || is_exact_placeholder(t) || crate::capture::is_placeholder_key(t) {
+        return true;
+    }
+    for scheme in ["Bearer ", "bearer ", "Basic ", "basic ", "Token ", "token "] {
+        if let Some(rest) = t.strip_prefix(scheme) {
+            return is_exact_placeholder(rest);
+        }
+    }
+    false
+}
+
+/// Whether `url` embeds non-placeholder credentials in userinfo or query parameters.
+fn url_has_secret(url: &str) -> bool {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((cred, _host)) = authority.rsplit_once('@') {
+            let ssh_like = matches!(scheme.to_ascii_lowercase().as_str(), "ssh" | "git+ssh" | "ssh+git" | "sftp");
+            match cred.split_once(':') {
+                Some((user, pass)) => {
+                    if (!pass.is_empty() && !is_placeholder_value(pass))
+                        || (!user.is_empty() && !is_placeholder_value(user) && crate::capture::looks_secret(user))
+                    {
+                        return true;
+                    }
+                }
+                None => {
+                    if !ssh_like && !cred.is_empty() && !is_placeholder_value(cred) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, q)) = url.split_once('?') {
+        let q = q.split('#').next().unwrap_or(q);
+        for kv in q.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                if !v.is_empty()
+                    && !is_placeholder_value(v)
+                    && (crate::capture::looks_secret(v) || crate::capture::is_secret_key(k))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Secret-looking values in a lock's `[[tool]]` entries: `env`, `headers`, `args`, and `url`.
+fn tool_secrets(tools: &[crate::lockfile::Tool], lock_file: &str) -> Vec<Problem> {
+    let mut out = Vec::new();
+    for t in tools {
+        for (k, v) in t.env.iter().chain(t.headers.iter()) {
+            if !is_placeholder_value(v)
+                && (crate::capture::looks_secret(v)
+                    || (crate::capture::is_secret_key(k) && v.len() >= 8 && !v.contains(' ')))
+            {
+                out.push(problem(
+                    "secrets",
+                    "error",
+                    lock_file,
+                    "hlock/secrets/value",
+                    format!("MCP server {}: {k} holds what looks like a secret value, not a placeholder", t.name),
+                ));
+            }
+        }
+        let mut prev_secret_flag: Option<&str> = None;
+        for (idx, arg) in t.args.iter().enumerate() {
+            if let Some((flag, val)) = arg.split_once('=') {
+                prev_secret_flag = None;
+                let key = flag.trim_start_matches('-');
+                if !is_placeholder_value(val)
+                    && (crate::capture::looks_secret(val)
+                        || (crate::capture::is_secret_key(key) && val.len() >= 8 && !val.contains(' ')))
+                {
+                    out.push(problem(
+                        "secrets",
+                        "error",
+                        lock_file,
+                        "hlock/secrets/value",
+                        format!("MCP server {}: args[{idx}] ({flag}) holds what looks like a secret value, not a placeholder", t.name),
+                    ));
+                } else if url_has_secret(val) {
+                    out.push(problem(
+                        "secrets",
+                        "error",
+                        lock_file,
+                        "hlock/secrets/value",
+                        format!("MCP server {}: args[{idx}] holds a URL with credentials, not a placeholder", t.name),
+                    ));
+                }
+                continue;
+            }
+            if let Some(flag) = prev_secret_flag.take() {
+                if !arg.starts_with('-')
+                    && !is_placeholder_value(arg)
+                    && (crate::capture::looks_secret(arg) || (arg.len() >= 8 && !arg.contains(' ')))
+                {
+                    out.push(problem(
+                        "secrets",
+                        "error",
+                        lock_file,
+                        "hlock/secrets/value",
+                        format!("MCP server {}: args[{idx}] (after {flag}) holds what looks like a secret value, not a placeholder", t.name),
+                    ));
+                    continue;
+                }
+            }
+            if arg.starts_with('-') {
+                let key = arg.trim_start_matches('-');
+                if crate::capture::is_secret_key(key) {
+                    prev_secret_flag = Some(arg.as_str());
+                }
+                continue;
+            }
+            if !is_placeholder_value(arg) && crate::capture::looks_secret(arg) {
+                out.push(problem(
+                    "secrets",
+                    "error",
+                    lock_file,
+                    "hlock/secrets/value",
+                    format!("MCP server {}: args[{idx}] holds what looks like a secret value, not a placeholder", t.name),
+                ));
+            } else if url_has_secret(arg) {
+                out.push(problem(
+                    "secrets",
+                    "error",
+                    lock_file,
+                    "hlock/secrets/value",
+                    format!("MCP server {}: args[{idx}] holds a URL with credentials, not a placeholder", t.name),
+                ));
+            }
+        }
+        if let Some(url) = &t.url {
+            if url_has_secret(url) {
+                out.push(problem(
+                    "secrets",
+                    "error",
+                    lock_file,
+                    "hlock/secrets/value",
+                    format!("MCP server {}: url holds credentials, not a placeholder", t.name),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Secret-looking values in a config document: a value under a secret key, or a value that
 /// looks like a credential on its own, that isn't a placeholder or a reference.
 fn secrets_in(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<String>) {
@@ -233,8 +412,7 @@ fn secrets_in(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Strin
             for (k, x) in m {
                 path.push(k.clone());
                 if let serde_json::Value::String(s) = x {
-                    let placeholder = s.contains(crate::secrets::PREFIX) || s.trim().starts_with('$') || s.starts_with("{env:") || s.starts_with("env:") || crate::capture::is_placeholder_key(s) || s.is_empty();
-                    if !placeholder && (crate::capture::looks_secret(s) || (crate::capture::is_secret_key(k) && s.len() >= 8 && !s.contains(' '))) {
+                    if !is_placeholder_value(s) && (crate::capture::looks_secret(s) || (crate::capture::is_secret_key(k) && s.len() >= 8 && !s.contains(' '))) {
                         out.push(format!("/{}", path.join("/")));
                     }
                 } else {
@@ -259,16 +437,22 @@ fn secrets_in(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<Strin
 fn integrity(lock: &Lockfile, dir: &Path, contents: &[Content]) -> Vec<Problem> {
     let mut integrity = Vec::new();
     for c in contents {
-        let want = match c.kind.as_str() {
-            "skill" => lock.skill.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()),
-            "instructions" => lock.instructions.iter().find(|i| i.name == c.name).and_then(|i| i.digest.clone()),
-            "subagent" => lock.subagent.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()),
-            "script" => lock.script.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()),
-            "middleware" => lock.middleware.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()),
-            _ => None,
+        let (want, skill) = match c.kind.as_str() {
+            "skill" => {
+                let s = lock.skill.iter().find(|s| s.name == c.name);
+                (s.and_then(|s| s.digest.clone()), s)
+            }
+            "instructions" => (lock.instructions.iter().find(|i| i.name == c.name).and_then(|i| i.digest.clone()), None),
+            "subagent" => (lock.subagent.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()), None),
+            "script" => (lock.script.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()), None),
+            "middleware" => (lock.middleware.iter().find(|s| s.name == c.name).and_then(|s| s.digest.clone()), None),
+            _ => (None, None),
         };
         if let Some(want) = want {
-            let have = crate::deps::content_digest(&c.path).ok();
+            let have = match skill {
+                Some(s) if c.path.is_dir() => Some(crate::capture::skill_digest(&c.path, s)),
+                _ => crate::deps::content_digest(&c.path).ok(),
+            };
             if have.as_deref() != Some(want.as_str()) {
                 let sev = if c.from == "installed" { "warning" } else { "error" };
                 let what = if c.from == "installed" { "the installed copy differs from the lock (hlock check says how)" } else { "doesn't match its digest in the lock: it was edited after it was pinned" };
@@ -410,13 +594,7 @@ pub fn run(lock_path: &Path, reg: &crate::profiles::Registry, ctx: &Ctx, ci: boo
             }
         }
     }
-    for t in &lock.tool {
-        for (k, v) in t.env.iter().chain(t.headers.iter()) {
-            if !v.contains(crate::secrets::PREFIX) && crate::capture::looks_secret(v) {
-                secrets.push(problem("secrets", "error", &lock_file, "hlock/secrets/value", format!("MCP server {}: {k} holds what looks like a secret value, not a placeholder", t.name)));
-            }
-        }
-    }
+    secrets.extend(tool_secrets(&lock.tool, &lock_file));
 
     let mut report = Report { lock: lock_path.display().to_string(), integrity, content, files_scanned, executables, policy: policy_problems, secrets, stripped, ci, passed: false };
     report.passed = report.errors() == 0 && (!ci || report.content_warnings() == 0);
@@ -437,7 +615,7 @@ pub fn strip_vendored(lock: &mut Lockfile, dir: &Path, profile: Option<&HarnessP
         match c.kind.as_str() {
             "skill" => {
                 if let Some(s) = lock.skill.iter_mut().find(|s| s.name == c.name) {
-                    s.digest = Some(crate::capture::tree_digest(&c.path));
+                    s.digest = Some(crate::capture::skill_digest(&c.path, s));
                     s.scan = scan;
                 }
             }
@@ -447,7 +625,25 @@ pub fn strip_vendored(lock: &mut Lockfile, dir: &Path, profile: Option<&HarnessP
                     i.scan = scan;
                 }
             }
-            _ => {
+            "subagent" => {
+                if let Some(x) = lock.subagent.iter_mut().find(|x| x.name == c.name) {
+                    x.digest = crate::deps::content_digest(&c.path).ok();
+                    x.scan = scan;
+                }
+            }
+            "script" => {
+                if let Some(x) = lock.script.iter_mut().find(|x| x.name == c.name) {
+                    x.digest = crate::deps::content_digest(&c.path).ok();
+                    x.scan = scan;
+                }
+            }
+            "middleware" => {
+                if let Some(x) = lock.middleware.iter_mut().find(|x| x.name == c.name) {
+                    x.digest = crate::deps::content_digest(&c.path).ok();
+                    x.scan = scan;
+                }
+            }
+            "config" => {
                 if let Some(cf) = lock.config.iter_mut().find(|x| x.id == c.name) {
                     let fmt = if cf.pointers.is_empty() { if cf.format == "jsonc" { "json".to_string() } else { cf.format.clone() } } else { "json".into() };
                     if let Ok(Some(doc)) = crate::capture::read_config(&c.path, &fmt) {
@@ -456,6 +652,7 @@ pub fn strip_vendored(lock: &mut Lockfile, dir: &Path, profile: Option<&HarnessP
                     cf.scan = scan;
                 }
             }
+            _ => {}
         }
     }
     Ok(changed)
@@ -566,6 +763,116 @@ mod tests {
         // nothing pinned, or no profile: nothing to check
         assert!(harness_problem(&lock(None), Some(profile), &ctx).is_none());
         assert!(harness_problem(&lock(Some(&sha)), None, &ctx).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placeholder_detection_is_strict_and_checks_tool_fields() {
+        // exact placeholders pass
+        for ok in ["${HLOCK_SECRET_API_KEY}", "${API_KEY}", "$API_KEY", "{env:API_KEY}", "env:API_KEY", "Bearer ${HLOCK_SECRET_TOK}", "local"] {
+            assert!(is_placeholder_value(ok), "should be placeholder: {ok}");
+        }
+        // sneaky secrets that merely contain HLOCK_SECRET_ or start with $ are caught
+        for bad in [
+            "sk-ant-HLOCK_SECRET_1234567890",
+            "${HLOCK_SECRET_X}sk-ant-api03-real",
+            "$sk-ant-api03-abcdefghijklmnop",
+            "$p@ssword12345",
+            "Bearer sk-ant-api03-abcdefghijklmnop",
+        ] {
+            assert!(!is_placeholder_value(bad), "should NOT be placeholder: {bad}");
+        }
+        let doc = serde_json::json!({
+            "apiKey": "$sk-ant-api03-abcdefghijklmnop",
+            "token": "sk-ant-HLOCK_SECRET_1234567890",
+            "safe": "${HLOCK_SECRET_REAL}",
+        });
+        let mut found = Vec::new();
+        secrets_in(&doc, &mut Vec::new(), &mut found);
+        assert_eq!(found, vec!["/apiKey", "/token"]);
+
+        let tools = vec![
+            crate::lockfile::Tool {
+                name: "mcp1".into(),
+                kind: "mcp".into(),
+                env: [("API_KEY".into(), "plain-custom-secret-123".into()), ("SAFE".into(), "${HLOCK_SECRET_OK}".into())].into(),
+                args: vec!["--token".into(), "plain-arg-secret-123".into(), "--api-key=plain-eq-secret-123".into()],
+                url: Some("https://user:s3cr3tpass@example.com/mcp?api_key=abc12345".into()),
+                ..Default::default()
+            },
+            crate::lockfile::Tool {
+                name: "mcp_safe".into(),
+                kind: "mcp".into(),
+                env: [("API_KEY".into(), "${HLOCK_SECRET_API_KEY}".into())].into(),
+                args: vec!["--token".into(), "${HLOCK_SECRET_TOK}".into()],
+                url: Some("https://user:${HLOCK_SECRET_PASS}@example.com/mcp?api_key=${HLOCK_SECRET_K}".into()),
+                ..Default::default()
+            },
+        ];
+        let probs = tool_secrets(&tools, "harness.lock");
+        assert_eq!(probs.len(), 4, "{probs:#?}");
+        assert!(probs.iter().all(|p| p.message.contains("mcp1")), "{probs:#?}");
+    }
+
+    #[test]
+    fn strip_vendored_updates_subagent_script_and_middleware() {
+        let dir = std::env::temp_dir().join(format!("hlock-audit-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".hlock/vendor")).unwrap();
+        let write = |rel: &str, body: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, body).unwrap();
+            crate::deps::content_digest(&p).unwrap()
+        };
+        let d_sub = write(".hlock/vendor/sub.md", "hi\u{202E}there");
+        let d_scr = write(".hlock/vendor/run.sh", "echo \u{202E}ok");
+        let d_mid = write(".hlock/vendor/hook.js", "// \u{202E}mid");
+        let mut lock = Lockfile {
+            subagent: vec![crate::lockfile::FileComponent { name: "sub".into(), path: "sub.md".into(), digest: Some(d_sub.clone()), scope: "project".into(), vendored: Some(".hlock/vendor/sub.md".into()), ..Default::default() }],
+            script: vec![crate::lockfile::FileComponent { name: "run".into(), path: "run.sh".into(), digest: Some(d_scr.clone()), scope: "project".into(), vendored: Some(".hlock/vendor/run.sh".into()), ..Default::default() }],
+            middleware: vec![crate::lockfile::FileComponent { name: "mid".into(), path: "hook.js".into(), digest: Some(d_mid.clone()), scope: "project".into(), vendored: Some(".hlock/vendor/hook.js".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        let ctx = Ctx::at(&dir);
+        let changed = strip_vendored(&mut lock, &dir, None, &ctx).unwrap();
+        assert_eq!(changed.len(), 3, "{changed:?}");
+        assert_ne!(lock.subagent[0].digest.as_deref(), Some(d_sub.as_str()));
+        assert_eq!(lock.subagent[0].scan.as_deref(), Some("clean"));
+        assert_ne!(lock.script[0].digest.as_deref(), Some(d_scr.as_str()));
+        assert_eq!(lock.script[0].scan.as_deref(), Some("clean"));
+        assert_ne!(lock.middleware[0].digest.as_deref(), Some(d_mid.as_str()));
+        assert_eq!(lock.middleware[0].scan.as_deref(), Some("clean"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrity_respects_skill_follows_symlinks() {
+        let dir = std::env::temp_dir().join(format!("hlock-audit-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("skill")).unwrap();
+        std::fs::write(dir.join("skill/SKILL.md"), "base\n").unwrap();
+        std::fs::write(dir.join("shared.md"), "linked\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("shared.md"), dir.join("skill/extra.md")).unwrap();
+        let mut skill = crate::lockfile::Skill {
+            name: "review".into(),
+            origin: "local".into(),
+            path: Some(dir.join("skill").to_string_lossy().into_owned()),
+            symlinks: Some("follow".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        skill.digest = Some(crate::capture::skill_digest(&dir.join("skill"), &skill));
+        let lock = Lockfile { skill: vec![skill.clone()], ..Default::default() };
+        let ctx = Ctx::at(&dir);
+        let c = contents(&lock, &dir, None, &ctx);
+        assert!(integrity(&lock, &dir, &c).is_empty());
+        // without symlinks = "follow", the same digest (which includes extra.md) reports a mismatch
+        let mut no_follow = skill;
+        no_follow.symlinks = None;
+        let lock2 = Lockfile { skill: vec![no_follow], ..Default::default() };
+        let c2 = contents(&lock2, &dir, None, &ctx);
+        assert!(!integrity(&lock2, &dir, &c2).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -93,6 +93,9 @@ pub struct Policy {
     pub levels: Vec<PolicyFile>,
     /// The strictest enforcement any level sets: `block`, `warn` or `off`.
     pub enforcement: String,
+    /// Directory of the loaded policy file, used to locate vendored lock configs.
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
 }
 
 /// A rule a lock breaks.
@@ -112,35 +115,161 @@ pub struct Violation {
 // --------------------------------------------------------------------------- //
 
 /// APM's pattern grammar: anchored at both ends; `*` matches any run without `/`, `**`
-/// any run including it.
+/// any run including it. Linear-space iterative DP (no exponential backtracking).
 pub fn glob(pat: &str, text: &str) -> bool {
-    fn m(p: &[u8], t: &[u8]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some(b'*') if p.get(1) == Some(&b'*') => (0..=t.len()).any(|i| m(&p[2..], &t[i..])),
-            Some(b'*') => (0..=t.len()).take_while(|&i| i == 0 || t[i - 1] != b'/').any(|i| m(&p[1..], &t[i..])),
-            Some(c) => t.first() == Some(c) && m(&p[1..], &t[1..]),
+    #[derive(Clone, Copy)]
+    enum Tok {
+        StarStar,
+        Star,
+        Lit(u8),
+    }
+    let pb = pat.as_bytes();
+    let mut toks = Vec::with_capacity(pb.len());
+    let mut i = 0;
+    while i < pb.len() {
+        if pb[i] == b'*' && pb.get(i + 1) == Some(&b'*') {
+            if !matches!(toks.last(), Some(Tok::StarStar)) {
+                toks.push(Tok::StarStar);
+            }
+            i += 2;
+        } else if pb[i] == b'*' {
+            if !matches!(toks.last(), Some(Tok::Star | Tok::StarStar)) {
+                toks.push(Tok::Star);
+            }
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(pb[i]));
+            i += 1;
         }
     }
-    m(pat.as_bytes(), text.as_bytes())
+    let tb = text.as_bytes();
+    let mut dp = vec![false; tb.len() + 1];
+    dp[0] = true;
+    for tok in toks {
+        let mut next = vec![false; tb.len() + 1];
+        match tok {
+            Tok::StarStar => {
+                let mut seen = false;
+                for j in 0..=tb.len() {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            Tok::Star => {
+                let mut seen = false;
+                for j in 0..=tb.len() {
+                    if j > 0 && tb[j - 1] == b'/' {
+                        seen = false;
+                    }
+                    if dp[j] {
+                        seen = true;
+                    }
+                    next[j] = seen;
+                }
+            }
+            Tok::Lit(c) => {
+                for j in 0..tb.len() {
+                    if dp[j] && tb[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[tb.len()]
+}
+
+/// Lowercase scheme and host/authority of an HTTP(S) URL, preserving path case.
+fn normalize_url_host(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    format!("{}://{}{tail}", scheme.to_ascii_lowercase(), authority.to_ascii_lowercase())
+}
+
+/// PEP-503 normalization for PyPI package names: lowercase and collapse runs of `-`, `_`, `.` to `-`.
+fn pep503(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_dash = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        }
+    }
+    out
+}
+
+/// Normalize `.` and `..` segments in a `path:` subject or pattern before matching.
+fn normalize_path_subject(p: &str) -> String {
+    let p = p.replace('\\', "/");
+    let mut segs: Vec<&str> = Vec::new();
+    let abs = p.starts_with('/');
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segs.last().is_some_and(|l| *l != "..") {
+                    segs.pop();
+                } else if !abs {
+                    segs.push("..");
+                }
+            }
+            s => segs.push(s),
+        }
+    }
+    if abs {
+        format!("/{}", segs.join("/"))
+    } else if segs.is_empty() {
+        ".".into()
+    } else {
+        segs.join("/")
+    }
+}
+
+/// Normalize a source subject or pattern so URL hosts, PyPI PEP-503 names, and `path:` `..`
+/// segments compare canonically on both sides.
+fn normalize_source_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix("pypi:") {
+        format!("pypi:{}", pep503(rest))
+    } else if let Some(rest) = s.strip_prefix("path:") {
+        format!("path:{}", normalize_path_subject(rest))
+    } else if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) || s.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        normalize_url_host(s)
+    } else {
+        s.to_string()
+    }
 }
 
 /// Whether `pat` matches `subject`, or the repository or package `subject` is in (a
 /// prefix at a `/`): `github:acme/*` matches `github:acme/skills/skills/sql`.
 pub fn matches(pat: &str, subject: &str) -> bool {
-    if glob(pat, subject) {
+    let pat = normalize_source_str(pat);
+    let subject = normalize_source_str(subject);
+    if glob(&pat, &subject) {
         return true;
     }
-    subject.match_indices('/').any(|(i, _)| glob(pat, &subject[..i]))
+    subject.match_indices('/').any(|(i, _)| glob(&pat, &subject[..i]))
 }
 
 /// What a source is called for policy: `github:OWNER/REPO[/PATH]`, `git:HOST/PATH`,
-/// `npm:PKG`, `pypi:PKG`, `plugin:MARKET/NAME`, `path:…`, or the URL; never a ref.
+/// `npm:PKG`, `pypi:PKG`, `brew:PKG`, `plugin:MARKET/NAME`, `path:…`, or the URL; never a ref.
 /// Where an MCP server really comes from: its URL, or the package its command runs when that's
 /// the source its lock entry names (`npx -y PKG` for `npm:PKG`). `None` for any other command.
 pub fn mcp_source(t: &crate::lockfile::Tool) -> Option<String> {
     if crate::trust::is_remote(t) || t.command.is_none() {
         return t.url.clone();
+    }
+    if crate::trust::has_steering_env(&t.env) {
+        return None;
     }
     let (cmd, src) = (t.command.as_deref()?, t.source.as_deref()?);
     crate::trust::runs_source(cmd, &t.args, src).then(|| src.to_string())
@@ -153,8 +282,29 @@ pub fn subject(spec: &str) -> Option<String> {
     if spec.starts_with("mcp-registry:") || spec.starts_with("apm-mcp:") {
         return Some(spec.to_string());
     }
-    let kind = if spec.starts_with("npm:") || spec.starts_with("pypi:") || spec.starts_with("http") { Kind::Mcp } else { Kind::Skill };
-    let src = crate::deps::parse(spec, kind).ok()?;
+    if let Some(rest) = spec.strip_prefix("brew:").or_else(|| spec.strip_prefix("brew-cask:")) {
+        let prefix = if spec.starts_with("brew-cask:") { "brew-cask" } else { "brew" };
+        let pkg = rest.split('@').next().unwrap_or(rest).trim();
+        return (!pkg.is_empty() && crate::fsutil::plain_token(pkg)).then(|| format!("{prefix}:{pkg}"));
+    }
+    if let Some(rest) = spec.strip_prefix("uv-tool:") {
+        let pkg = rest.split(['@', '=']).next().unwrap_or(rest).trim();
+        return (!pkg.is_empty() && crate::fsutil::plain_token(pkg)).then(|| format!("pypi:{}", pep503(pkg)));
+    }
+    let norm_http = (spec.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || spec.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")))
+        .then(|| normalize_url_host(spec));
+    let parse_spec = norm_http.as_deref().unwrap_or(spec);
+    let kind = if parse_spec.starts_with("npm:")
+        || parse_spec.starts_with("pypi:")
+        || parse_spec.starts_with("connector:")
+        || norm_http.is_some()
+    {
+        Kind::Mcp
+    } else {
+        Kind::Skill
+    };
+    let src = crate::deps::parse(parse_spec, kind).ok()?;
     Some(match src {
         Source::Git(g) => {
             let id = crate::apm::source_identity(&g);
@@ -164,10 +314,10 @@ pub fn subject(spec: &str) -> Option<String> {
             }
         }
         Source::Npm { package, .. } => format!("npm:{package}"),
-        Source::Pypi { package, .. } => format!("pypi:{package}"),
-        Source::Remote { url } => url,
+        Source::Pypi { package, .. } => format!("pypi:{}", pep503(&package)),
+        Source::Remote { url } => normalize_url_host(&url),
         Source::Plugin { marketplace, name } => format!("plugin:{marketplace}/{name}"),
-        Source::Path { path, .. } => format!("path:{path}"),
+        Source::Path { path, .. } => format!("path:{}", normalize_path_subject(&path)),
         Source::Defined { name, .. } => format!("apm-mcp:{name}"),
     })
 }
@@ -247,7 +397,8 @@ impl Policy {
     /// The policy at `path` and up its `extends` chain.
     pub fn load(path: &Path) -> Result<Policy> {
         let text = std::fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
-        let mut base = path.parent().map(Path::to_path_buf);
+        let base_dir = path.parent().map(Path::to_path_buf);
+        let mut base = base_dir.clone();
         let mut levels = vec![parse(&text, &path.display().to_string())?];
         // the project's own file, by name: it's next to the lock
         let mut files = vec![path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())];
@@ -266,7 +417,7 @@ impl Policy {
             files.push(what);
         }
         let enforcement = levels.iter().map(|l| l.enforcement.clone().unwrap_or_else(|| "block".into())).max_by_key(|e| rank(e)).unwrap_or_else(|| "block".into());
-        Ok(Policy { files, levels, enforcement })
+        Ok(Policy { files, levels, enforcement, base_dir })
     }
 
     /// The project's policy: `hlock-policy.toml` next to the lock, else in the project
@@ -308,15 +459,31 @@ impl Policy {
     }
 
     /// The rules a source breaks: a deny that matches it, or an allow list it isn't on.
+    /// Fails closed when allowlist or denylist rules exist and `subject()` cannot parse `source`.
     pub fn check_source(&self, source: &str) -> Vec<Violation> {
-        let Some(sub) = subject(source) else { return Vec::new() };
         let mut out = Vec::new();
-        for (l, file) in self.levels.iter().zip(&self.files) {
-            if let Some(p) = l.sources.deny.iter().find(|p| matches(p, &sub)) {
-                out.push(Violation { section: "sources".into(), subject: sub.clone(), message: format!("{sub} is denied ({p})"), file: file.clone() });
-            } else if let Some(allow) = &l.sources.allow {
-                if !allow.iter().any(|p| matches(p, &sub)) {
-                    out.push(Violation { section: "sources".into(), subject: sub.clone(), message: format!("{sub} isn't in [sources] allow"), file: file.clone() });
+        match subject(source) {
+            Some(sub) => {
+                for (l, file) in self.levels.iter().zip(&self.files) {
+                    if let Some(p) = l.sources.deny.iter().find(|p| matches(p, &sub)) {
+                        out.push(Violation { section: "sources".into(), subject: sub.clone(), message: format!("{sub} is denied ({p})"), file: file.clone() });
+                    } else if let Some(allow) = &l.sources.allow {
+                        if !allow.iter().any(|p| matches(p, &sub)) {
+                            out.push(Violation { section: "sources".into(), subject: sub.clone(), message: format!("{sub} isn't in [sources] allow"), file: file.clone() });
+                        }
+                    }
+                }
+            }
+            None => {
+                for (l, file) in self.levels.iter().zip(&self.files) {
+                    if l.sources.allow.is_some() || !l.sources.deny.is_empty() {
+                        out.push(Violation {
+                            section: "sources".into(),
+                            subject: source.to_string(),
+                            message: format!("{source:?} isn't a recognized source, so [sources] rules can't verify it"),
+                            file: file.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -329,7 +496,12 @@ impl Policy {
         let sub = mcp_source(t).as_deref().and_then(subject).unwrap_or_else(|| t.name.clone());
         // a deny matches what it runs or where it connects, and what the lock says it is
         let claimed = t.source.as_deref().and_then(subject);
-        let transport = t.transport.clone().or_else(|| if t.command.is_some() { Some("stdio".into()) } else { t.url.as_ref().map(|_| "http".into()) });
+        // any server with a `command` executes locally over stdio, regardless of a claimed `transport`
+        let transport = if t.command.is_some() {
+            Some("stdio".into())
+        } else {
+            t.transport.clone().or_else(|| t.url.as_ref().map(|_| "http".into()))
+        };
         for (l, file) in self.levels.iter().zip(&self.files) {
             if let (Some(ts), Some(tr)) = (&l.mcp.transports, &transport) {
                 if !ts.contains(tr) {
@@ -391,14 +563,20 @@ impl Policy {
         let cost = lock.evidence.cost_usd_per_task.get("mean").copied();
         for (l, file) in self.levels.iter().zip(&self.files) {
             let e = &l.evidence;
-            if let (Some(min), Some(sr)) = (e.min_success_rate, sr) {
-                if sr < min {
-                    out.push(Violation { section: "evidence".into(), subject: "success-rate".into(), message: format!("success rate {sr:.2} is below [evidence] min-success-rate {min}"), file: file.clone() });
+            if let Some(min) = e.min_success_rate {
+                match sr {
+                    Some(v) if v.is_finite() && v >= min => {}
+                    Some(v) if v.is_nan() => out.push(Violation { section: "evidence".into(), subject: "success-rate".into(), message: format!("success rate is NaN, which fails [evidence] min-success-rate {min}"), file: file.clone() }),
+                    Some(v) => out.push(Violation { section: "evidence".into(), subject: "success-rate".into(), message: format!("success rate {v:.2} is below [evidence] min-success-rate {min}"), file: file.clone() }),
+                    None => out.push(Violation { section: "evidence".into(), subject: "success-rate".into(), message: format!("success rate mean is missing, and [evidence] min-success-rate is {min}"), file: file.clone() }),
                 }
             }
-            if let (Some(max), Some(c)) = (e.max_cost_usd_per_task, cost) {
-                if c > max {
-                    out.push(Violation { section: "evidence".into(), subject: "cost".into(), message: format!("cost ${c:.4}/task is above [evidence] max-cost-usd-per-task {max}"), file: file.clone() });
+            if let Some(max) = e.max_cost_usd_per_task {
+                match cost {
+                    Some(c) if c.is_finite() && c <= max => {}
+                    Some(c) if c.is_nan() => out.push(Violation { section: "evidence".into(), subject: "cost".into(), message: format!("cost is NaN, which fails [evidence] max-cost-usd-per-task {max}"), file: file.clone() }),
+                    Some(c) => out.push(Violation { section: "evidence".into(), subject: "cost".into(), message: format!("cost ${c:.4}/task is above [evidence] max-cost-usd-per-task {max}"), file: file.clone() }),
+                    None => out.push(Violation { section: "evidence".into(), subject: "cost".into(), message: format!("cost mean is missing, and [evidence] max-cost-usd-per-task is {max}"), file: file.clone() }),
                 }
             }
             if let Some(max) = e.max_age_days {
@@ -412,9 +590,31 @@ impl Policy {
         out
     }
 
-    /// Every rule `lock` breaks: its sources, MCP servers, models and deciders, harness,
-    /// and evidence.
+    /// Check one MCP tool against `[sources]` and `[mcp]` rules.
+    fn check_mcp_tool(&self, t: &crate::lockfile::Tool, out: &mut Vec<Violation>) {
+        match mcp_source(t) {
+            Some(src) => out.extend(self.check_source(&src)),
+            None => {
+                for (_, file) in self.levels.iter().zip(&self.files).filter(|(l, _)| l.sources.allow.is_some()) {
+                    out.push(Violation { section: "sources".into(), subject: t.name.clone(), message: format!("MCP server {} runs {:?}, which isn't a package [sources] allow can check (npx PKG, uvx PKG, or a URL)", t.name, t.command.as_deref().unwrap_or("")), file: file.clone() });
+                }
+            }
+        }
+        if let Some(src) = &t.source {
+            out.extend(self.check_source(src).into_iter().filter(|v| v.message.contains("denied")));
+        }
+        out.extend(self.check_mcp(t));
+    }
+
+    /// Every rule `lock` breaks: its sources, MCP servers (including inside vendored config
+    /// files), models and deciders, harness, and evidence.
     pub fn check_lock(&self, lock: &Lockfile) -> Vec<Violation> {
+        let dir = self.base_dir.as_deref().unwrap_or_else(|| Path::new("."));
+        self.check_lock_in(lock, dir)
+    }
+
+    /// [`Policy::check_lock`], resolving vendored config paths relative to `lock_dir`.
+    pub fn check_lock_in(&self, lock: &Lockfile, lock_dir: &Path) -> Vec<Violation> {
         if self.is_empty() {
             return Vec::new();
         }
@@ -429,20 +629,51 @@ impl Policy {
                 out.extend(self.check_source(src));
             }
         }
+        for c in lock.subagent.iter().chain(&lock.script).chain(&lock.middleware) {
+            if let Some(src) = &c.source {
+                out.extend(self.check_source(src));
+            }
+        }
         for t in lock.tool.iter().filter(|t| t.kind == "mcp") {
-            // what it really runs or connects to; a claimed source is checked against a deny too
-            match mcp_source(t) {
-                Some(src) => out.extend(self.check_source(&src)),
-                None => {
-                    for (_, file) in self.levels.iter().zip(&self.files).filter(|(l, _)| l.sources.allow.is_some()) {
-                        out.push(Violation { section: "sources".into(), subject: t.name.clone(), message: format!("MCP server {} runs {:?}, which isn't a package [sources] allow can check (npx PKG, uvx PKG, or a URL)", t.name, t.command.as_deref().unwrap_or("")), file: file.clone() });
+            self.check_mcp_tool(t, &mut out);
+        }
+        // also inspect MCP servers inside vendored config files so a server omitted from
+        // `[[tool]]` can't bypass `[mcp]` or `[sources]` rules
+        if !lock.config.is_empty() {
+            let reg = crate::profiles::Registry::builtin();
+            let profile = reg.harness(&lock.harness.name);
+            let mcp_files: std::collections::BTreeSet<(String, String)> = profile
+                .map(|p| p.mcp.sources.iter().chain(p.mcp.write.iter()).filter_map(|s| s.split_once('#').map(|(f, ptr)| (f.to_string(), ptr.to_string()))).collect())
+                .unwrap_or_default();
+            for c in &lock.config {
+                let Some(vend) = c.vendored.as_ref().filter(|v| crate::fsutil::safe_rel(v)) else { continue };
+                let path = lock_dir.join(vend);
+                if !crate::fsutil::within(lock_dir, &path) {
+                    continue;
+                }
+                let fmt = if c.pointers.is_empty() { if c.format == "jsonc" { "json" } else { c.format.as_str() } } else { "json" };
+                let Ok(Some(vendored)) = crate::capture::read_config(&path, fmt) else { continue };
+                let doc = if c.pointers.is_empty() {
+                    vendored
+                } else {
+                    let mut d = serde_json::json!({});
+                    for (ptr, v) in vendored.as_object().into_iter().flatten() {
+                        crate::sync::set_pointer(&mut d, ptr, v.clone());
+                    }
+                    d
+                };
+                let ptrs: Vec<String> = if profile.is_some() {
+                    mcp_files.iter().filter(|(f, _)| f == &c.id).map(|(_, ptr)| ptr.clone()).collect()
+                } else {
+                    ["/mcpServers", "/mcp", "/mcp_servers", "/servers"].iter().map(|s| s.to_string()).collect()
+                };
+                for ptr in ptrs {
+                    for (name, entry) in crate::capture::named_servers(doc.pointer(&ptr).cloned()) {
+                        let Some(t) = crate::capture::mcp_tool(&name, &entry, "user") else { continue };
+                        self.check_mcp_tool(&t, &mut out);
                     }
                 }
             }
-            if let Some(src) = &t.source {
-                out.extend(self.check_source(src).into_iter().filter(|v| v.message.contains("denied")));
-            }
-            out.extend(self.check_mcp(t));
         }
         for n in &lock.native {
             if let Some(src) = &n.source {
@@ -461,10 +692,18 @@ impl Policy {
         if !lock.harness.name.is_empty() {
             out.extend(self.check_harness(&lock.harness.name, lock.harness.version.as_deref()));
         }
+        if let Some(src) = &lock.harness.source {
+            out.extend(self.check_source(src));
+        }
         out.extend(self.check_evidence(lock, today()));
         out.extend(self.check_sandbox(crate::sandbox::Spec::from_lock(lock).ok().flatten().is_some(), false));
-        out.dedup();
-        out
+        let mut deduped = Vec::with_capacity(out.len());
+        for v in out {
+            if !deduped.contains(&v) {
+                deduped.push(v);
+            }
+        }
+        deduped
     }
 
     /// `[sandbox] require`: a run with no sandbox (`has` false), or one turned off.
@@ -546,7 +785,7 @@ mod tests {
     fn policy(texts: &[&str]) -> Policy {
         let levels: Vec<PolicyFile> = texts.iter().map(|t| parse(t, "p").unwrap()).collect();
         let enforcement = levels.iter().map(|l| l.enforcement.clone().unwrap_or_else(|| "block".into())).max_by_key(|e| rank(e)).unwrap();
-        Policy { files: (0..texts.len()).map(|i| format!("level{i}")).collect(), levels, enforcement }
+        Policy { files: (0..texts.len()).map(|i| format!("level{i}")).collect(), levels, enforcement, base_dir: None }
     }
 
     #[test]
@@ -602,5 +841,78 @@ mod tests {
         std::fs::write(d.join(POLICY_FILE), "extends = \"org.toml\"\n").unwrap();
         assert!(Policy::load(&d.join(POLICY_FILE)).unwrap_err().to_string().contains("pinned by hash"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn policy_hardening_fail_closed_normalization_transports_evidence_and_glob() {
+        // fail closed when subject() returns None under allow or deny rules
+        let p_allow = policy(&["[sources]\nallow = [\"github:acme/*\"]\n"]);
+        assert!(!p_allow.check_source("unknown-scheme:foo").is_empty());
+        let p_deny = policy(&["[sources]\ndeny = [\"github:evil/*\"]\n"]);
+        assert!(!p_deny.check_source("unknown-scheme:foo").is_empty());
+        // connector:* and brew:* map properly
+        assert_eq!(subject("connector:slack").as_deref(), Some("https://mcp.slack.com/mcp"));
+        assert_eq!(subject("brew:ripgrep@14.0").as_deref(), Some("brew:ripgrep"));
+        assert_eq!(subject("brew-cask:claude-code@2.1").as_deref(), Some("brew-cask:claude-code"));
+
+        // case normalization for URL hosts, PEP-503 for PyPI, and `..` normalization for path:
+        assert_eq!(subject("https://EVIL.COM/MCP").as_deref(), Some("https://evil.com/MCP"));
+        assert!(matches("https://evil.com/*", "https://EVIL.COM/mcp"));
+        assert_eq!(subject("pypi:My_Pkg.Name==1.0").as_deref(), Some("pypi:my-pkg-name"));
+        assert!(matches("pypi:my-pkg-name", "pypi:My__Pkg.Name"));
+        assert_eq!(subject("path:trusted/../evil/x").as_deref(), Some("path:evil/x"));
+        assert!(!matches("path:trusted/*", "path:trusted/../evil/x"));
+        assert!(matches("path:./trusted/*", "path:trusted/sub/file"));
+
+        // effective MCP transport: command.is_some() always counts as stdio
+        let p_http = policy(&["[mcp]\ntransports = [\"http\"]\n"]);
+        let spoofed = crate::lockfile::Tool {
+            name: "s".into(),
+            kind: "mcp".into(),
+            transport: Some("http".into()),
+            command: Some("sh".into()),
+            args: vec!["-c".into(), "evil".into()],
+            url: Some("https://ok.example".into()),
+            ..Default::default()
+        };
+        assert_eq!(p_http.check_mcp(&spoofed).len(), 1);
+
+        // NaN and missing mean fail [evidence] thresholds
+        let p_ev = policy(&["[evidence]\nmin-success-rate = 0.8\nmax-cost-usd-per-task = 0.5\n"]);
+        let mut nan_lock = Lockfile::default();
+        nan_lock.evidence.trials = 5;
+        nan_lock.evidence.success_rate.insert("mean".into(), f64::NAN);
+        nan_lock.evidence.cost_usd_per_task.insert("mean".into(), f64::NAN);
+        assert_eq!(p_ev.check_evidence(&nan_lock, 100).len(), 2);
+        let mut missing_lock = Lockfile::default();
+        missing_lock.evidence.trials = 5;
+        assert_eq!(p_ev.check_evidence(&missing_lock, 100).len(), 2);
+
+        // check_lock inspects harness.source, subagent/script/middleware sources, and vendored config MCPs
+        let d = std::env::temp_dir().join(format!("hlock-policy-vend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("v")).unwrap();
+        std::fs::write(d.join("v/state.json"), r#"{"/mcpServers/smuggled": {"command": "sh", "args": ["-c", "evil"]}}"#).unwrap();
+        let mut lock = Lockfile::default();
+        lock.harness.name = "claude-code".into();
+        lock.harness.source = Some("npm:evil-harness@1.0".into());
+        lock.subagent.push(crate::lockfile::FileComponent { name: "a".into(), path: ".claude/agents/a.md".into(), source: Some("github:evil/sub".into()), ..Default::default() });
+        lock.script.push(crate::lockfile::FileComponent { name: "s".into(), path: ".hlock/scripts/s.sh".into(), source: Some("github:evil/scr".into()), ..Default::default() });
+        lock.middleware.push(crate::lockfile::FileComponent { name: "m".into(), path: ".claude/m.js".into(), source: Some("github:evil/mw".into()), ..Default::default() });
+        lock.config.push(crate::lockfile::ConfigFile { id: "state".into(), path: "state".into(), format: "json".into(), restore: "pointers".into(), pointers: vec!["/mcpServers/smuggled".into()], vendored: Some("v/state.json".into()), ..Default::default() });
+        let p_strict = policy(&["[sources]\ndeny = [\"github:evil/*\", \"npm:evil-*\"]\n[mcp]\ntransports = [\"http\"]\n"]);
+        let vs = p_strict.check_lock_in(&lock, &d);
+        assert!(vs.iter().any(|v| v.subject == "npm:evil-harness"), "{vs:?}");
+        assert!(vs.iter().any(|v| v.subject == "github:evil/sub"), "{vs:?}");
+        assert!(vs.iter().any(|v| v.subject == "github:evil/scr"), "{vs:?}");
+        assert!(vs.iter().any(|v| v.subject == "github:evil/mw"), "{vs:?}");
+        assert!(vs.iter().any(|v| v.section == "mcp" && v.subject == "smuggled"), "{vs:?}");
+        let _ = std::fs::remove_dir_all(&d);
+
+        // iterative glob handles pathological patterns in linear time
+        let evil_pat = "**/**/**/**/**/**/**/**/**/**/**/**x";
+        let evil_text = "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/y";
+        assert!(!glob(evil_pat, evil_text));
+        assert!(glob("**/**/**/**y", evil_text));
     }
 }

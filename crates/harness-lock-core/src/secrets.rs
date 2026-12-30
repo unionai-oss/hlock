@@ -12,7 +12,7 @@
 //! The secrets file holds references only; a literal value there is an error.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -29,15 +29,25 @@ pub const PREFIX: &str = "HLOCK_SECRET_";
 /// The keychain service hlock stores secrets under.
 pub const SERVICE: &str = "hlock";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most of a secret command's output read; a longer value is refused.
 const MAX_VALUE: usize = 1 << 20;
 
 /// A secret's value and where it came from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Found {
     pub value: String,
     /// `environment`, `keychain`, or `secrets file (command)` and the like.
     pub source: String,
+}
+
+impl std::fmt::Debug for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Found")
+            .field("value", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 /// `GITHUB_TOKEN` or `HLOCK_SECRET_GITHUB_TOKEN` → `HLOCK_SECRET_GITHUB_TOKEN`.
@@ -83,7 +93,11 @@ impl Reference {
 /// The references in the secrets file, by full name. A missing file is empty.
 pub fn references(ctx: &Ctx) -> Result<BTreeMap<String, Reference>> {
     let path = secrets_file(ctx);
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(BTreeMap::new()) };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(Error::Profile(format!("{}: {e}", path.display()))),
+    };
     let bad = |m: String| Error::Profile(format!("{}: {m}", path.display()));
     let doc: toml::Value = toml::from_str(&text).map_err(|e| bad(e.to_string()))?;
     let Some(table) = doc.get("secrets") else { return Ok(BTreeMap::new()) };
@@ -107,11 +121,18 @@ pub fn references(ctx: &Ctx) -> Result<BTreeMap<String, Reference>> {
     Ok(out)
 }
 
-// Commands can be slow or prompt (`op read` asks for Touch ID), so each runs once per process.
-static COMMAND_CACHE: Mutex<BTreeMap<String, Option<String>>> = Mutex::new(BTreeMap::new());
+// Commands can be slow or prompt (`op read` asks for Touch ID), so each runs once per
+// `(cmd, cwd, env)` per process.
+type CacheKey = (String, PathBuf, Vec<(String, String)>);
+static COMMAND_CACHE: Mutex<BTreeMap<CacheKey, Option<String>>> = Mutex::new(BTreeMap::new());
 
 fn run_command(cmd: &str, ctx: &Ctx) -> Option<String> {
-    if let Some(hit) = COMMAND_CACHE.lock().ok().and_then(|c| c.get(cmd).cloned()) {
+    let key: CacheKey = (
+        cmd.to_string(),
+        ctx.cwd.clone(),
+        ctx.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    );
+    if let Some(hit) = COMMAND_CACHE.lock().ok().and_then(|c| c.get(&key).cloned()) {
         return hit;
     }
     let value = (|| {
@@ -126,7 +147,7 @@ fn run_command(cmd: &str, ctx: &Ctx) -> Option<String> {
         (out.success && !out.truncated && !v.is_empty()).then_some(v)
     })();
     if let Ok(mut c) = COMMAND_CACHE.lock() {
-        c.insert(cmd.to_string(), value.clone());
+        c.insert(key, value.clone());
     }
     value
 }
@@ -135,7 +156,17 @@ fn resolve_reference(r: &Reference, ctx: &Ctx) -> Option<String> {
     match r {
         Reference::Command(c) => run_command(c, ctx),
         Reference::Env(v) => ctx.var(v).map(str::to_string),
-        Reference::File(f) => std::fs::read_to_string(ctx.expand(f, None)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        Reference::File(f) => {
+            let path = ctx.expand(f, None);
+            let bytes = crate::fsutil::read_regular(&path, MAX_VALUE + 1).ok()?;
+            if bytes.len() > MAX_VALUE {
+                return None;
+            }
+            String::from_utf8(bytes)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
     }
 }
 
@@ -145,8 +176,15 @@ pub fn lookup(name: &str, ctx: &Ctx) -> Option<Found> {
     if let Some(v) = ctx.var(&name) {
         return Some(Found { value: v.to_string(), source: "environment".into() });
     }
-    if let Some(r) = references(ctx).ok().and_then(|m| m.get(&name).cloned()) {
-        return resolve_reference(&r, ctx).map(|value| Found { value, source: format!("secrets file ({})", r.kind()) });
+    match references(ctx) {
+        Ok(m) => {
+            if let Some(r) = m.get(&name) {
+                return resolve_reference(r, ctx).map(|value| Found { value, source: format!("secrets file ({})", r.kind()) });
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "hlock: warning: {e}");
+        }
     }
     keychain_get(&name, ctx).map(|value| Found { value, source: "keychain".into() })
 }
@@ -157,8 +195,15 @@ pub fn locate(name: &str, ctx: &Ctx) -> Option<String> {
     if ctx.var(&name).is_some() {
         return Some("environment".into());
     }
-    if let Some(r) = references(ctx).ok().and_then(|m| m.get(&name).cloned()) {
-        return Some(format!("secrets file ({})", r.kind()));
+    match references(ctx) {
+        Ok(m) => {
+            if let Some(r) = m.get(&name) {
+                return Some(format!("secrets file ({})", r.kind()));
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "hlock: warning: {e}");
+        }
     }
     keychain_get(&name, ctx).map(|_| "keychain".into())
 }
@@ -182,20 +227,73 @@ pub fn keychain(ctx: &Ctx) -> Option<(&'static str, PathBuf)> {
 }
 
 fn keychain_run(bin: &Path, args: &[&str], stdin: Option<&str>, ctx: &Ctx) -> Option<(bool, String)> {
+    keychain_run_timeout(bin, args, stdin, ctx, KEYCHAIN_TIMEOUT)
+}
+
+fn keychain_run_timeout(bin: &Path, args: &[&str], stdin: Option<&str>, ctx: &Ctx, timeout: Duration) -> Option<(bool, String)> {
+    let Some(input) = stdin else {
+        let mut cmd = Command::new(bin);
+        cmd.args(args).env_clear().envs(&ctx.env).stdin(Stdio::null());
+        let out = process::run(cmd, &Limits { timeout: Some(timeout), ..Default::default() }).ok()?;
+        return (!out.timed_out).then(|| (out.success, out.stdout_text()));
+    };
     let mut child = Command::new(bin)
         .args(args)
         .env_clear()
         .envs(&ctx.env)
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input.as_bytes()).ok()?;
+    if let Some(mut pipe) = child.stdin.take() {
+        let bytes = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        });
     }
-    let out = child.wait_with_output().ok()?;
-    Some((out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned()))
+    let stdout_handle = child.stdout.take().map(|so| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = so.take(MAX_VALUE as u64).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.take(MAX_VALUE as u64).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if start.elapsed() > timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    }?;
+    let stdout = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let _ = stderr_handle.and_then(|h| h.join().ok());
+    Some((status.success(), String::from_utf8_lossy(&stdout).into_owned()))
+}
+
+fn check_service(service: &str) -> Result<()> {
+    if service.is_empty() || service.chars().any(|c| c == '\0' || c.is_ascii_control()) {
+        Err(Error::Manifest(format!("{service:?} isn't a valid keychain service name")))
+    } else {
+        Ok(())
+    }
 }
 
 /// A secret from the keychain, if there is one.
@@ -213,11 +311,15 @@ pub fn keychain_get(name: &str, ctx: &Ctx) -> Option<String> {
 
 /// Store a secret in the keychain. The value goes over stdin, never on a command line.
 pub fn keychain_set(name: &str, value: &str, ctx: &Ctx) -> Result<String> {
+    if name.chars().any(|c| c == '\0' || c.is_ascii_control()) {
+        return Err(Error::Manifest(format!("{name:?} isn't a valid secret name (control characters aren't allowed)")));
+    }
     let name = full_name(name);
     check_name(&name)?;
+    check_service(SERVICE)?;
     let (kind, bin) = keychain(ctx).ok_or_else(no_keychain)?;
-    if value.is_empty() || value.contains(['\n', '\r']) {
-        return Err(Error::Manifest("a secret must be one non-empty line".into()));
+    if value.is_empty() || value.chars().any(|c| c == '\0' || c.is_ascii_control()) {
+        return Err(Error::Manifest("a secret must be one non-empty line without control characters".into()));
     }
     let ok = match kind {
         "security" => {
@@ -349,11 +451,85 @@ mod tests {
     #[test]
     fn keychain_names_are_plain() {
         let c = ctx(&[], Path::new("/nonexistent"));
-        for bad in ["X\" -w evil", "A B", "A;B", ""] {
-            assert!(keychain_set(bad, "v", &c).unwrap_err().to_string().contains("isn't a valid secret name"), "{bad}");
+        for bad in ["X\" -w evil", "A B", "A;B", "", "GH_TOKEN\0", "GH_TOKEN\n", "GH\x07TOKEN"] {
+            assert!(keychain_set(bad, "v", &c).unwrap_err().to_string().contains("isn't a valid secret name"), "{bad:?}");
         }
         assert!(check_name("HLOCK_SECRET_GH_TOKEN").is_ok());
+        assert!(check_service("hlock").is_ok());
+        assert!(check_service("bad\0svc").is_err());
+        assert!(check_service("bad\nsvc").is_err());
         // a fine name gets as far as finding no keychain (HLOCK_KEYCHAIN=0 here)
         assert!(keychain_set("GH_TOKEN", "v", &c).unwrap_err().to_string().contains("no keychain"));
+    }
+
+    #[test]
+    fn found_debug_redacts_value() {
+        let f = Found { value: "sk-super-secret".into(), source: "environment".into() };
+        let dbg = format!("{f:?}");
+        assert!(!dbg.contains("sk-super-secret"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("environment"), "{dbg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_cache_keys_by_cmd_cwd_and_env() {
+        let d1 = std::env::temp_dir().join(format!("hlock-secrets-cache1-{}", std::process::id()));
+        let d2 = std::env::temp_dir().join(format!("hlock-secrets-cache2-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d1);
+        let _ = std::fs::create_dir_all(&d2);
+        let c1 = Ctx { home: d1.clone(), cwd: d1.clone(), env: [("VAL".into(), "one".into()), ("HLOCK_KEYCHAIN".into(), "0".into())].into(), path: vec![] };
+        let c2 = Ctx { home: d1.clone(), cwd: d1.clone(), env: [("VAL".into(), "two".into()), ("HLOCK_KEYCHAIN".into(), "0".into())].into(), path: vec![] };
+        let c3 = Ctx { home: d2.clone(), cwd: d2.clone(), env: [("VAL".into(), "one".into()), ("HLOCK_KEYCHAIN".into(), "0".into())].into(), path: vec![] };
+        let cmd = "printf '%s|%s' \"$PWD\" \"$VAL\"";
+        let v1 = run_command(cmd, &c1).unwrap();
+        let v2 = run_command(cmd, &c2).unwrap();
+        let v3 = run_command(cmd, &c3).unwrap();
+        assert_ne!(v1, v2);
+        assert_ne!(v1, v3);
+        let _ = std::fs::remove_dir_all(&d1);
+        let _ = std::fs::remove_dir_all(&d2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reference_file_rejects_symlinks_and_oversized_files() {
+        let d = std::env::temp_dir().join(format!("hlock-secrets-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("real"), "my-secret\n").unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        std::fs::write(d.join("huge"), vec![b'a'; MAX_VALUE + 16]).unwrap();
+        let c = ctx(&[], &d);
+        assert_eq!(resolve_reference(&Reference::File(d.join("real").to_string_lossy().into_owned()), &c).as_deref(), Some("my-secret"));
+        assert_eq!(resolve_reference(&Reference::File(d.join("link").to_string_lossy().into_owned()), &c), None);
+        assert_eq!(resolve_reference(&Reference::File(d.join("huge").to_string_lossy().into_owned()), &c), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn references_propagates_read_errors_other_than_not_found() {
+        let d = std::env::temp_dir().join(format!("hlock-secrets-direrr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // point HLOCK_SECRETS_FILE at a directory so read_to_string fails with a non-NotFound error
+        std::fs::create_dir_all(d.join("as-dir")).unwrap();
+        let c = ctx(&[("HLOCK_SECRETS_FILE", d.join("as-dir").to_str().unwrap())], &d);
+        assert!(references(&c).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_run_enforces_timeout() {
+        let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let c = ctx(&[("PATH", &path)], Path::new("/tmp"));
+        let t = std::time::Instant::now();
+        let res = keychain_run_timeout(Path::new("/bin/sh"), &["-c", "sleep 30"], None, &c, Duration::from_millis(150));
+        assert!(res.is_none());
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let t2 = std::time::Instant::now();
+        let res2 = keychain_run_timeout(Path::new("/bin/sh"), &["-c", "sleep 30"], Some("pw\n"), &c, Duration::from_millis(150));
+        assert!(res2.is_none());
+        assert!(t2.elapsed() < Duration::from_secs(5));
     }
 }

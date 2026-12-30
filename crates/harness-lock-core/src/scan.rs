@@ -210,23 +210,62 @@ pub(crate) fn is_binary_name(file: &str) -> bool {
     file.rsplit('/').next().and_then(|f| f.rsplit_once('.')).is_some_and(|(_, e)| BINARY.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Hidden characters in a file's bytes. A file named as binary (`.png`, `.zip`, …) or a
-/// file with a NUL byte that isn't valid UTF-8 (a compiled executable) isn't text: not
-/// scanned, verified by its digest instead. Other files are scanned anyway, decoding what
-/// they can: one stray byte mustn't turn the scan off.
+/// Magic headers of known binary formats (images, archives, executables, PDF, WASM) that
+/// aren't text and are verified by digest instead of scanned for Unicode.
+fn has_binary_magic(bytes: &[u8]) -> bool {
+    const MAGICS: &[&[u8]] = &[
+        b"\x89PNG\r\n\x1a\n",
+        b"\xFF\xD8\xFF",
+        b"GIF87a",
+        b"GIF89a",
+        b"%PDF-",
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"\x1F\x8B",
+        b"\x7FELF",
+        b"\xFE\xED\xFA\xCE",
+        b"\xCE\xFA\xED\xFE",
+        b"\xFE\xED\xFA\xCF",
+        b"\xCF\xFA\xED\xFE",
+        b"\xCA\xFE\xBA\xBE",
+        b"\x00asm",
+        b"BZh",
+        b"\xFD7zXZ\x00",
+        b"\x28\xB5\x2F\xFD",
+    ];
+    MAGICS.iter().any(|m| bytes.starts_with(m))
+}
+
+/// Extensions of text/config/code files where raw UTF-8 surrogate byte sequences are always
+/// suspicious even if NUL bytes are also present.
+const TEXT_EXTS: [&str; 26] = [
+    "md", "markdown", "txt", "json", "jsonc", "json5", "toml", "yaml", "yml", "xml", "html", "htm",
+    "js", "mjs", "cjs", "ts", "mts", "cts", "py", "sh", "bash", "zsh", "cfg", "ini", "conf", "mdc",
+];
+
+fn is_text_name(file: &str) -> bool {
+    file.rsplit('/').next().and_then(|f| f.rsplit_once('.')).is_some_and(|(_, e)| TEXT_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Hidden characters in a file's bytes. Only files named as binary (`.png`, `.zip`, …) or
+/// starting with a known binary format magic header (ELF, Mach-O, PNG, PDF, ZIP, GZIP,
+/// WASM, …) are skipped. Any other file — even one with injected NUL or invalid UTF-8
+/// bytes — is still scanned lossily so stray bytes can't turn the scan off; for compiled
+/// extensionless binaries (invalid UTF-8 + NUL), raw surrogate byte patterns from machine
+/// code are skipped while actual hidden Unicode characters are still caught.
 pub fn scan_bytes(bytes: &[u8], file: &str) -> Vec<Finding> {
-    if is_binary_name(file) {
+    if is_binary_name(file) || has_binary_magic(bytes) {
         return Vec::new();
     }
     match std::str::from_utf8(bytes) {
         Ok(t) if !t.contains('\0') => scan_text(t, file),
-        // valid UTF-8 with a NUL byte, or invalid UTF-8 without one: still text-ish
-        // enough to scan what it can
         Ok(_) => scan_text(&String::from_utf8_lossy(bytes).replace('\0', ""), file),
-        // invalid UTF-8 with a NUL byte: machine code, not text
-        Err(_) if bytes.contains(&0) => Vec::new(),
-        _ => {
-            let mut out = scan_invalid(bytes, file);
+        Err(_) => {
+            let mut out = if !bytes.contains(&0) || is_text_name(file) {
+                scan_invalid(bytes, file)
+            } else {
+                Vec::new()
+            };
             out.extend(scan_text(&String::from_utf8_lossy(bytes).replace('\0', ""), file));
             out
         }
@@ -370,18 +409,29 @@ pub fn scan_path_with(root: &Path, label: &str, trust_symlink: bool) -> Vec<Find
         }
         let Ok(bytes) = crate::fsutil::read_skill_file(&f, MAX_SCAN, trust_symlink) else { continue };
         let found = scan_bytes(&bytes, &name);
-        // a config file's escapes (`\u202e`) become characters when it's read
+        // a config file's escapes (`\u202e`) become characters when it's read; strip any
+        // leading UTF-8 BOM so a BOM can't prevent parsing and hide escaped characters.
         let parsed: Option<serde_json::Value> = match name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()) {
-            Some(e) if e == "json" => std::str::from_utf8(&bytes).ok().and_then(|t| serde_json::from_str(t).ok()),
-            Some(e) if e == "toml" => std::str::from_utf8(&bytes).ok().and_then(|t| toml::from_str::<toml::Value>(t).ok()).and_then(|v| serde_json::to_value(v).ok()),
-            Some(e) if e == "yaml" || e == "yml" => std::str::from_utf8(&bytes).ok().and_then(|t| serde_norway::from_str(t).ok()),
+            Some(e) if matches!(e.as_str(), "json" | "jsonc" | "json5") => {
+                std::str::from_utf8(&bytes).ok().and_then(|t| crate::capture::parse_config(t.strip_prefix('\u{FEFF}').unwrap_or(t), &e).ok())
+            }
+            Some(e) if e == "toml" => std::str::from_utf8(&bytes).ok().and_then(|t| toml::from_str::<toml::Value>(t.strip_prefix('\u{FEFF}').unwrap_or(t)).ok()).and_then(|v| serde_json::to_value(v).ok()),
+            Some(e) if e == "yaml" || e == "yml" => std::str::from_utf8(&bytes).ok().and_then(|t| serde_norway::from_str(t.strip_prefix('\u{FEFF}').unwrap_or(t)).ok()),
             _ => None,
         };
-        let raw: std::collections::BTreeSet<String> = found.iter().map(|x| x.codepoint.clone()).collect();
+        let mut raw_max: std::collections::BTreeMap<String, Severity> = std::collections::BTreeMap::new();
+        for x in &found {
+            raw_max
+                .entry(x.codepoint.clone())
+                .and_modify(|s| *s = (*s).max(x.severity))
+                .or_insert(x.severity);
+        }
         out.extend(found);
         if let Some(v) = parsed {
-            // only what the raw scan didn't already see
-            out.extend(scan_value(&v, &name).into_iter().filter(|x| !raw.contains(&x.codepoint)));
+            // keep findings the raw scan didn't already see at an equal or higher severity
+            out.extend(scan_value(&v, &name).into_iter().filter(|x| {
+                raw_max.get(&x.codepoint).is_none_or(|&s| x.severity > s)
+            }));
         }
     }
     out
@@ -505,8 +555,11 @@ mod tests {
         assert_eq!((f[0].codepoint.as_str(), f[0].severity, f[0].line), ("U+D800", Severity::Critical, 2));
         // one stray byte doesn't turn the scan off; a file named as binary isn't scanned
         assert_eq!(scan_bytes("x\u{202E}\0".as_bytes(), "a.md")[0].codepoint, "U+202E");
-        // machine code isn't text: a NUL byte plus invalid UTF-8 isn't scanned
-        assert!(scan_bytes(&[b"exec".as_slice(), &[0], &[0xCF, 0x80, 0xED, 0xA0, 0xFF]].concat(), "impeccable").is_empty());
+        // real binary formats (ELF, Mach-O, PNG, ...) aren't scanned
+        assert!(scan_bytes(&[b"\x7FELF".as_slice(), &[0], "\u{202E}".as_bytes()].concat(), "impeccable").is_empty());
+        assert!(scan_bytes(&[b"\xCF\xFA\xED\xFE".as_slice(), &[0], "\u{202E}".as_bytes()].concat(), "impeccable").is_empty());
+        // injecting a NUL byte plus invalid UTF-8 must NOT bypass the scanner
+        assert!(scan_bytes(&[b"x\0\xff".as_slice(), "\u{202E}".as_bytes()].concat(), "a.md").iter().any(|f| f.codepoint == "U+202E" && f.severity == Severity::Critical));
         // an invalid UTF-8 byte without a NUL byte is still scanned
         assert!(scan_bytes(&[b"x".as_slice(), "\u{202E}".as_bytes(), b"\xff"].concat(), "a.md").iter().any(|f| f.codepoint == "U+202E"));
         assert!(scan_bytes("\u{202E}".as_bytes(), "logo.png").is_empty());
@@ -559,5 +612,26 @@ mod tests {
         assert_eq!(trusted_findings.len(), 2, "trusted symlinked file must be scanned for hidden chars");
         assert!(trusted_findings.iter().any(|finding| finding.file == "skill/leak.md" && finding.codepoint == "U+202E"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_path_unescapes_jsonc_and_json5_and_preserves_higher_severity() {
+        let d = std::env::temp_dir().join(format!("hlock-scan-json5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // jsonc with comment, trailing comma, and escaped bidi override
+        std::fs::write(d.join("a.jsonc"), "// comment\n{\"cmd\": \"echo \\u202e hi\",}\n").unwrap();
+        // json5 with unquoted key, single quotes, and escaped tag character
+        std::fs::write(d.join("b.json5"), "{ // comment\n  cmd: 'echo \\u202e hi',\n}\n").unwrap();
+        // raw leading BOM is Info, while escaped \ufeff mid-string is Warning: higher severity must survive dedup
+        std::fs::write(d.join("c.json"), "\u{FEFF}{\"k\": \"x\\ufeffy\"}\n").unwrap();
+
+        let fa = scan_path(&d.join("a.jsonc"), "a.jsonc");
+        assert!(fa.iter().any(|f| f.codepoint == "U+202E" && f.severity == Severity::Critical), "{fa:?}");
+        let fb = scan_path(&d.join("b.json5"), "b.json5");
+        assert!(fb.iter().any(|f| f.codepoint == "U+202E" && f.severity == Severity::Critical), "{fb:?}");
+        let fc = scan_path(&d.join("c.json"), "c.json");
+        assert!(fc.iter().any(|f| f.codepoint == "U+FEFF" && f.severity == Severity::Warning), "{fc:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
