@@ -471,7 +471,9 @@ graders = [
     // a FIFO would block a plain read forever
     let fifo = std::ffi::CString::new(ws.join("notes.md").to_string_lossy().as_bytes()).unwrap();
     // SAFETY: a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0);
     let (url, req) = fake_model("{\"criteria\": [true]}");
     let judge = JudgeConfig { model: "local:tiny".into(), base_url: Some(url), ..Default::default() };
     let start = std::time::Instant::now();

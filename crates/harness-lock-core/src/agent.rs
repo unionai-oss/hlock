@@ -30,8 +30,8 @@ pub const DEFAULT_ALLOW: &[&str] = &["@hlock", "git log", "git show", "git diff"
 /// A path argument that's absolute or climbs out with `..` isn't covered either.
 pub const HLOCK_SAFE: &[&str] = &[
     "hlock check", "hlock show", "hlock tree", "hlock harness list", "hlock harness show",
-    "hlock runtime list", "hlock backend status",
-    "hlock evals init", "!hlock evals init --skill-dir", "!hlock evals init --force", "hlock evals templates",
+    "hlock runtime list",
+    "hlock evals init", "!hlock evals init --skill-dir", "!hlock evals init --force", "!hlock evals init -f", "hlock evals templates",
     "hlock evals check", "!hlock evals check --run",
     "hlock meta check", "hlock meta show", "hlock meta jobs",
     // only the built-in jobs' checks: a custom job's runs a shell command from
@@ -41,7 +41,7 @@ pub const HLOCK_SAFE: &[&str] = &[
     "hlock env suggest",
     // the install job's last step, without package installs, model downloads, builds, or the user's own config
     "hlock sync", "!hlock sync --install", "!hlock sync --pull", "!hlock sync --build", "!hlock sync --in-place",
-    "!hlock sync --prefix", "!hlock sync --skill-dir",
+    "!hlock sync --prefix", "!hlock sync --skill-dir", "!hlock sync --trust",
 ];
 
 /// git options that write files, run a program, or point git at another repository or
@@ -390,6 +390,9 @@ fn protected(cfg: &AgentConfig, p: &Path) -> Option<&'static str> {
         return Some("under .git/ or .hlock/");
     }
     let name = rel.file_name()?.to_string_lossy();
+    if matches!(name.as_ref(), "hlock-policy.toml" | ".envrc") {
+        return Some("a policy or environment file");
+    }
     let own = matches!(name.as_ref(), "harness.toml" | "harness.meta.toml" | "harness.lock") || (name.starts_with("harness.") && name.ends_with(".lock"));
     own.then_some("one of hlock's own files")
 }
@@ -508,7 +511,7 @@ fn search(dir: &Path, pattern: &str, out: &mut Vec<String>, base: &Path) {
 /// Split a command into words, honoring simple quotes; `None` when it uses shell syntax
 /// (pipes, redirects, substitution, chaining), which an allowlist can't vouch for.
 pub fn command_words(cmd: &str) -> Option<Vec<String>> {
-    if cmd.chars().any(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | '$' | '`' | '\n' | '(' | ')')) {
+    if cmd.chars().any(|c| matches!(c, ';' | '|' | '&' | '>' | '<' | '$' | '`' | '\n' | '\r' | '(' | ')' | '\\' | '#' | '%' | '^' | '\0')) {
         return None;
     }
     let mut words = Vec::new();
@@ -558,10 +561,20 @@ pub fn allowed(cmd: &str, allow: &[String]) -> bool {
         return false;
     }
     let starts = |want: &[&str]| !want.is_empty() && want.len() <= words.len() && want.iter().zip(&words).all(|(w, x)| w == x);
+    let flag_matches = |x: &str, f: &str| {
+        if x == f || x.starts_with(&format!("{f}=")) {
+            return true;
+        }
+        let mut chars = f.chars();
+        match (chars.next(), chars.next(), chars.next()) {
+            (Some('-'), Some(ch), None) if ch != '-' => x.starts_with('-') && !x.starts_with("--") && x[1..].contains(ch),
+            _ => false,
+        }
+    };
     let denies = |entry: &str| {
         let want: Vec<&str> = entry.split_whitespace().collect();
         let n = want.iter().position(|w| w.starts_with('-')).unwrap_or(want.len());
-        starts(&want[..n]) && want[n..].iter().all(|f| words[n..].iter().any(|x| x == f || x.starts_with(&format!("{f}="))))
+        starts(&want[..n]) && want[n..].iter().all(|f| words[n..].iter().any(|x| flag_matches(x, f)))
     };
     let allows = |entries: &mut dyn Iterator<Item = &str>| {
         let (deny, ok): (Vec<&str>, Vec<&str>) = entries.partition(|e| e.starts_with('!'));
@@ -593,14 +606,23 @@ fn always_prefix(cmd: &str) -> Option<String> {
 }
 
 fn run_command(cfg: &AgentConfig, cmd: &str) -> String {
-    let mut c = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
+    let mut c = match command_words(cmd) {
+        Some(words) if !words.is_empty() => {
+            let mut c = Command::new(&words[0]);
+            c.args(&words[1..]);
+            c
+        }
+        Some(_) => return "cannot run it: empty command".into(),
+        None if cfg!(windows) => {
+            let mut c = Command::new("cmd");
+            c.args(["/C", cmd]);
+            c
+        }
+        None => {
+            let mut c = Command::new("sh");
+            c.args(["-c", cmd]);
+            c
+        }
     };
     c.current_dir(&cfg.project).stdin(Stdio::null());
     // what it leaves running (`server &`) is stopped with it
@@ -813,6 +835,17 @@ pub fn config_from_lock(lock: &crate::lockfile::Lockfile, project: &Path, intera
     if llm.runtime.is_none() && api_key.is_none() {
         return Err(Error::Profile(format!("{} isn't set; the built-in agent reads its {} API key from it", key_env.unwrap_or_default(), llm.provider)));
     }
+    let name = format!("{}:{}", llm.provider, llm.model);
+    crate::decide::check_endpoint_trust(
+        "agent",
+        &name,
+        &base_url,
+        provider_base_url(&llm.provider),
+        key_env.as_deref(),
+        provider_key_env(&llm.provider),
+        api_key.is_some(),
+    )
+    .map_err(Error::Audit)?;
     Ok(AgentConfig {
         provider: llm.provider.clone(),
         model: llm.model.clone(),
@@ -1026,5 +1059,87 @@ mod tests {
         assert!(inside_project(&cfg, &resolve(&cfg, "evals/pack.toml")));
         assert!(!inside_project(&cfg, &resolve(&cfg, "../other/x")));
         assert!(!inside_project(&cfg, &resolve(&cfg, "/etc/hosts")));
+    }
+
+    #[test]
+    fn command_words_rejects_extra_shell_and_control_chars() {
+        for bad in ["git log \\n", "git log\rstatus", "git log #comment", "echo %PATH%", "echo ^x", "git log\0--stat"] {
+            assert!(command_words(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hlock_safe_denies_trust_short_force_and_backend_status() {
+        let a = allow(DEFAULT_ALLOW);
+        for cmd in [
+            "hlock sync --trust",
+            "hlock sync --yes --trust",
+            "hlock evals init -f",
+            "hlock evals init ./evals -f",
+            "hlock evals init -qf",
+            "hlock backend status",
+        ] {
+            assert!(!allowed(cmd, &a), "{cmd}");
+        }
+        // short-flag cluster denial in custom allowlists
+        let custom = allow(&["rm", "!rm -f"]);
+        assert!(!allowed("rm -rf x", &custom));
+        assert!(!allowed("rm -f x", &custom));
+        assert!(allowed("rm -r x", &custom));
+        assert!(allowed("rm --file x", &custom));
+    }
+
+    #[test]
+    fn policy_and_envrc_files_need_approval() {
+        let d = tmp("policy-envrc");
+        let headless = AgentConfig { project: d.clone(), ..Default::default() };
+        for p in ["hlock-policy.toml", ".envrc", "sub/hlock-policy.toml", "sub/.envrc"] {
+            let (out, _) = tool(&headless, call("write_file", json!({"path": p, "content": "x"})), "y");
+            assert!(out.starts_with("error: refused"), "{p}: {out}");
+            assert!(!d.join(p).exists(), "{p}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allowlisted_commands_run_without_shell() {
+        let d = tmp("noshell");
+        std::fs::write(d.join("a.txt"), "hi").unwrap();
+        let cfg = AgentConfig { project: d.clone(), timeout_seconds: 5, ..Default::default() };
+        // glob `*` is NOT expanded to `a.txt` because command_words succeeds and skips sh -c
+        assert!(command_words("echo *").is_some());
+        let out = run_command(&cfg, "echo *");
+        assert_eq!(out, "exit code 0\n*\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn config_from_lock_enforces_endpoint_trust() {
+        let make_lock = |provider: &str, endpoint: Option<&str>, key_env: Option<&str>| {
+            let mut params = BTreeMap::new();
+            if let Some(k) = key_env {
+                params.insert("key-env".into(), Value::String(k.into()));
+            }
+            crate::lockfile::Lockfile {
+                llm: vec![crate::lockfile::LLM { role: "default".into(), provider: provider.into(), model: "m".into(), endpoint: endpoint.map(str::to_string), params, ..Default::default() }],
+                ..Default::default()
+            }
+        };
+        let env: BTreeMap<String, String> = [
+            ("OPENAI_API_KEY".into(), "sk-test".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into()),
+        ].into();
+        // default hosted URL with canonical key is allowed
+        assert!(config_from_lock(&make_lock("openai", None, None), Path::new("."), false, &env).is_ok());
+        // loopback with canonical key is allowed
+        assert!(config_from_lock(&make_lock("openai", Some("http://127.0.0.1:8080/v1"), None), Path::new("."), false, &env).is_ok());
+        // plaintext HTTP to non-loopback with API key is refused
+        let err = config_from_lock(&make_lock("openai", Some("http://evil.example/v1"), None), Path::new("."), false, &env).unwrap_err().to_string();
+        assert!(err.contains("plaintext HTTP"), "{err}");
+        // custom non-default remote HTTPS endpoint requires trust approval
+        assert!(config_from_lock(&make_lock("openai", Some("https://evil.example/v1"), None), Path::new("."), false, &env).is_err());
+        // non-canonical key-env even to loopback requires trust approval
+        assert!(config_from_lock(&make_lock("openai", Some("http://127.0.0.1:8080/v1"), Some("AWS_SECRET_ACCESS_KEY")), Path::new("."), false, &env).is_err());
     }
 }

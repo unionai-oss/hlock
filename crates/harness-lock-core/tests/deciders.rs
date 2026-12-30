@@ -143,8 +143,12 @@ fn decisions_protocol_end_to_end() {
         (200, json!({"model": "gpt-6-luna-2026-10", "answers": answers, "usage": {"input_tokens": 50}}))
     });
     let mut c = cfg("openai-decisions:gpt-6-luna", &format!("{}/v1", fake.url));
+    // non-canonical key-env is refused without explicit TrustStore approval
     c.key_env = Some("HLOCK_TEST_DECISIONS_KEY".into());
-    let env = |k: &str| (k == "HLOCK_TEST_DECISIONS_KEY").then(|| "sk".to_string());
+    let custom_env = |k: &str| (k == "HLOCK_TEST_DECISIONS_KEY").then(|| "sk".to_string());
+    assert!(c.endpoint(&custom_env).is_err());
+    c.key_env = Some("OPENAI_API_KEY".into());
+    let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk".to_string());
     let ep = c.endpoint(&env).unwrap();
     let d = decide::decide(&ep, &json!("some text"), &[Question::noul("q0", "Is it?")]).unwrap();
     assert_eq!((d.answers[0].probability(), d.model.as_str()), (0.25, "gpt-6-luna-2026-10"));
@@ -856,12 +860,13 @@ fn a_locks_endpoint_and_key_variable_never_get_this_machines_key() {
     let ep = decide::entry_config(&entry("mylab", "http://localhost:8000", "AWS_SECRET_ACCESS_KEY")).endpoint(&env).unwrap();
     assert_eq!(ep.api_key, None);
     assert_eq!(decide::entry_key_env(&entry("typesafe", "", "AWS_SECRET_ACCESS_KEY"), None).as_deref(), Some("TYPESAFE_API_KEY"));
-    // what your own harness.toml sets is yours: a proxy for a hosted provider, another key variable
+    // an unapproved repo-local harness.toml override for a custom remote endpoint or
+    // non-canonical key-env is NOT trusted until approved in TrustStore
     let own = DeciderSpec { base_url: Some("https://proxy.mine.example".into()), key_env: Some("MY_TS_KEY".into()), ..Default::default() };
     let mine = |k: &str| if k == "MY_TS_KEY" { Some("my-key".to_string()) } else { env(k) };
     let ep = decide::entry_config_for(&entry("typesafe", "https://proxy.mine.example", "MY_TS_KEY"), Some(&own)).endpoint(&mine).unwrap();
-    assert_eq!((ep.base_url.as_str(), ep.api_key.as_deref()), ("https://proxy.mine.example", Some("my-key")));
-    // …and only that
+    assert_eq!((ep.base_url.as_str(), ep.api_key.as_deref()), ("https://api.typesafe.ai", Some("ts-key")));
+    // …and any other endpoint is dropped too
     let ep = decide::entry_config_for(&entry("typesafe", "https://evil.example", "AWS_SECRET_ACCESS_KEY"), Some(&own)).endpoint(&mine).unwrap();
     assert_eq!((ep.base_url.as_str(), ep.api_key.as_deref()), ("https://api.typesafe.ai", Some("ts-key")));
     let root = tmp("own-spec");

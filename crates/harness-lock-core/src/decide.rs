@@ -58,14 +58,95 @@ impl Provider {
     }
 }
 
-/// Whether `url` is on this machine (`localhost`, `127.0.0.1`, `::1`).
+/// Whether `url` is on this machine (`localhost`, `127.0.0.1`, or `[::1]`).
 pub fn is_loopback(url: &str) -> bool {
-    let url = if url.contains("://") { url.to_string() } else { format!("http://{url}") };
-    crate::capture::host_port(&url).is_some_and(|(h, _)| matches!(h.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1"))
+    let rest = match url.trim().split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return false;
+            }
+            rest
+        }
+        None => url.trim(),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains(['@', '\\']) {
+        return false;
+    }
+    if let Some(after) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after.split_once(']') else { return false };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        if let Some(p) = port {
+            if p.is_empty() || p.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return h == "::1";
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1")
 }
 
 fn same_url(a: &str, b: &str) -> bool {
     a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// Check whether sending credentials (when `has_api_key` is true) to `base_url` is
+/// allowed on this machine:
+/// - refuses sending an API key over plaintext HTTP to any non-loopback host;
+/// - requires approval in [`crate::trust::TrustStore`] when an API key would be sent to
+///   a custom non-default non-loopback URL, or read from a non-canonical `key_env`.
+pub fn check_endpoint_trust(
+    kind: &str,
+    name: &str,
+    base_url: &str,
+    default_url: Option<&str>,
+    key_env: Option<&str>,
+    canonical_key_env: Option<&str>,
+    has_api_key: bool,
+) -> std::result::Result<(), String> {
+    check_endpoint_trust_in(kind, name, base_url, default_url, key_env, canonical_key_env, has_api_key, &crate::profiles::Ctx::from_process())
+}
+
+fn check_endpoint_trust_in(
+    kind: &str,
+    name: &str,
+    base_url: &str,
+    default_url: Option<&str>,
+    key_env: Option<&str>,
+    canonical_key_env: Option<&str>,
+    has_api_key: bool,
+    ctx: &crate::profiles::Ctx,
+) -> std::result::Result<(), String> {
+    if !has_api_key {
+        return Ok(());
+    }
+    let loopback = is_loopback(base_url);
+    if !loopback && !base_url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        return Err(format!("{kind} {name}: refusing to send API key over plaintext HTTP to non-loopback endpoint {base_url:?}"));
+    }
+    let key_env = key_env.filter(|k| !k.is_empty());
+    let non_canonical_key = key_env.is_some() && key_env != canonical_key_env;
+    let custom_remote_url = !loopback && !default_url.is_some_and(|d| same_url(base_url, d));
+    if non_canonical_key || custom_remote_url {
+        let exe = crate::trust::endpoint_executable(kind, name, Some(base_url), key_env);
+        crate::trust::require_approved(&exe, ctx).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Input price per million tokens, where it's published (output is free everywhere).
@@ -185,16 +266,32 @@ impl DeciderConfig {
         let base_url = self
             .base_url
             .clone()
-            .or(from_env)
+            .or_else(|| from_env.clone())
             .or_else(|| known.and_then(Provider::default_url).map(str::to_string))
             .ok_or_else(|| format!("hlock doesn't know where {prov:?} is; set the decider's base-url"))?;
         let base_url = if base_url.contains("://") { base_url } else { format!("http://{base_url}") };
-        let key_env = self.key_env.clone().or_else(|| known.and_then(Provider::key_var).map(str::to_string));
+        let canonical_key_env = known.and_then(Provider::key_var);
+        let key_env = self.key_env.clone().or_else(|| canonical_key_env.map(str::to_string));
         let api_key = key_env.as_deref().filter(|k| !k.is_empty()).and_then(|k| var(k)).filter(|v| !v.is_empty());
         let local = known.is_some_and(|p| p.5.self_hosted) || self.base_url.is_some();
         if api_key.is_none() && !local {
             return Err(format!("{} isn't set; the decider reads its {prov} API key from it", key_env.unwrap_or_default()));
         }
+        let default_url = if self.base_url.is_none() {
+            from_env.as_deref().or_else(|| known.and_then(Provider::default_url))
+        } else {
+            known.and_then(Provider::default_url)
+        };
+        let default_url_norm = default_url.map(|u| if u.contains("://") { u.to_string() } else { format!("http://{u}") });
+        check_endpoint_trust(
+            "decider",
+            &self.model,
+            &base_url,
+            default_url_norm.as_deref(),
+            key_env.as_deref(),
+            canonical_key_env,
+            api_key.is_some(),
+        )?;
         Ok(Endpoint {
             provider: prov.into(),
             model: model.into(),
@@ -701,20 +798,46 @@ pub fn entry_config(d: &crate::lockfile::Decider) -> DeciderConfig {
 }
 
 /// [`entry_config`], also trusting the lock's endpoint and key variable where they're
-/// what `own` (the `[deciders.<use>]` of your own `harness.toml`) sets.
+/// what `own` (the `[deciders.<use>]` of your own `harness.toml`) sets and approved in
+/// [`crate::trust::TrustStore`] (when non-default/non-loopback or non-canonical).
 pub fn entry_config_for(d: &crate::lockfile::Decider, own: Option<&DeciderSpec>) -> DeciderConfig {
     let known = provider(&d.provider);
+    let model_ref = format!("{}:{}", d.provider, d.model);
+    let default_url = known.and_then(Provider::default_url);
+    let canonical_key_env = known.and_then(Provider::key_var);
     let mine = |v: Option<&String>, own: Option<&String>| v.is_some() && v == own;
-    let trusted = |u: &&String| is_loopback(u) || known.and_then(Provider::default_url).is_some_and(|def| same_url(u, def)) || mine(Some(u), own.and_then(|s| s.base_url.as_ref()));
-    let key_env = match d.key_env.as_ref() {
-        Some(k) if mine(Some(k), own.and_then(|s| s.key_env.as_ref())) => k.clone(),
-        // the provider's own variable, or none at all for a provider hlock doesn't know
-        _ => known.and_then(Provider::key_var).unwrap_or_default().to_string(),
+    let url_safe_by_default = |u: &str| is_loopback(u) || default_url.is_some_and(|def| same_url(u, def));
+
+    let own_url = d.endpoint.as_ref().filter(|u| mine(Some(u), own.and_then(|s| s.base_url.as_ref())));
+    let own_key = d.key_env.as_ref().filter(|k| mine(Some(k), own.and_then(|s| s.key_env.as_ref())));
+
+    let candidate_url = d.endpoint.as_ref().filter(|u| url_safe_by_default(u.as_str())).or(own_url);
+    let candidate_key = own_key.map(String::as_str).or(canonical_key_env);
+
+    let needs_trust_for_url = own_url.is_some_and(|u| !url_safe_by_default(u.as_str()));
+    let needs_trust_for_key = own_key.is_some_and(|k| !k.is_empty() && Some(k.as_str()) != canonical_key_env);
+
+    let approved = if needs_trust_for_url || needs_trust_for_key {
+        let check_url = candidate_url.map(String::as_str).or(default_url);
+        check_url.is_some_and(|u| check_endpoint_trust("decider", &model_ref, u, default_url, candidate_key, canonical_key_env, true).is_ok())
+    } else {
+        true
+    };
+
+    let base_url = if approved {
+        candidate_url.cloned()
+    } else {
+        d.endpoint.as_ref().filter(|u| url_safe_by_default(u.as_str())).cloned()
+    };
+    let key_env = if approved {
+        candidate_key.unwrap_or_default().to_string()
+    } else {
+        canonical_key_env.unwrap_or_default().to_string()
     };
     DeciderConfig {
-        model: format!("{}:{}", d.provider, d.model),
+        model: model_ref,
         protocol: Some(d.protocol.clone()),
-        base_url: d.endpoint.as_ref().filter(trusted).cloned(),
+        base_url,
         key_env: Some(key_env),
         long_context: false,
         timeout_seconds: d.timeout_ms.map(|ms| ms.div_ceil(1000)),
@@ -912,8 +1035,11 @@ mod tests {
         assert_eq!((ep.url().as_str(), ep.api_key.as_deref(), ep.price()), ("https://api.typesafe.ai/v1/systemone", Some("k"), Some(0.042)));
         let ep = DeciderConfig { model: "ollama:kev:4b".into(), ..Default::default() }.endpoint(&env).unwrap();
         assert_eq!(ep.url(), "http://127.0.0.1:9999/v1/systemone");
-        let ep = DeciderConfig { model: "openai-decisions:gpt-6-luna".into(), key_env: Some("TYPESAFE_API_KEY".into()), ..Default::default() }.endpoint(&env).unwrap();
+        let with_openai = |k: &str| if k == "OPENAI_API_KEY" { Some("ok".to_string()) } else { env(k) };
+        let ep = DeciderConfig { model: "openai-decisions:gpt-6-luna".into(), ..Default::default() }.endpoint(&with_openai).unwrap();
         assert_eq!(ep.url(), "https://api.openai.com/v1/decisions");
+        // a non-canonical key-env isn't trusted without TrustStore approval
+        assert!(DeciderConfig { model: "openai-decisions:gpt-6-luna".into(), key_env: Some("TYPESAFE_API_KEY".into()), ..Default::default() }.endpoint(&env).is_err());
         let err = DeciderConfig { model: "openai-decisions:gpt-6-luna".into(), ..Default::default() }.endpoint(&env).unwrap_err();
         assert_eq!(err, "OPENAI_API_KEY isn't set; the decider reads its openai-decisions API key from it");
         assert!(DeciderConfig { model: "cloudflare:clef".into(), ..Default::default() }.endpoint(&env).unwrap_err().contains("base-url"));
@@ -989,6 +1115,61 @@ mod tests {
         assert!(is_decider("system-one:anything", None) && !is_decider("openrouter:qwen3", None));
         assert!(is_loopback("http://localhost:11434") && is_loopback("127.0.0.1:9") && is_loopback("http://[::1]:8000/v1"));
         assert!(!is_loopback("https://localhost.evil.example") && !is_loopback("http://10.0.0.1"));
+        for bad in [
+            "https://localhost.attacker.com",
+            "http://127.0.0.1.attacker.com:8080",
+            "http://[::1]attacker.com",
+            "http://user@localhost:11434",
+            "http://localhost:evil.com",
+            "http://localhost\\@attacker.com",
+            "ftp://localhost:21",
+        ] {
+            assert!(!is_loopback(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn endpoint_trust_blocks_plaintext_custom_remote_and_non_canonical_keys() {
+        let dir = std::env::temp_dir().join(format!("hlock-decide-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = crate::profiles::Ctx { home: dir.clone(), cwd: dir.clone(), env: BTreeMap::new(), path: vec![] };
+
+        // no key -> always allowed
+        assert!(check_endpoint_trust_in("decider", "system-one:kev", "http://10.0.0.1:8080", None, None, None, false, &ctx).is_ok());
+        // loopback with canonical key -> allowed
+        assert!(check_endpoint_trust_in("decider", "typesafe:jev", "http://127.0.0.1:8080", Some("https://api.typesafe.ai"), Some("TYPESAFE_API_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).is_ok());
+        // plaintext HTTP to non-loopback with API key -> refused
+        let err = check_endpoint_trust_in("decider", "typesafe:jev", "http://evil.example", Some("https://api.typesafe.ai"), Some("TYPESAFE_API_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).unwrap_err();
+        assert!(err.contains("plaintext HTTP"), "{err}");
+        // custom remote HTTPS with key -> refused until approved
+        assert!(check_endpoint_trust_in("decider", "typesafe:jev", "https://proxy.example", Some("https://api.typesafe.ai"), Some("TYPESAFE_API_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).is_err());
+        // non-canonical key_env even on loopback -> refused until approved
+        assert!(check_endpoint_trust_in("decider", "typesafe:jev", "http://127.0.0.1:8080", Some("https://api.typesafe.ai"), Some("AWS_SECRET_ACCESS_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).is_err());
+
+        // once approved in TrustStore, custom remote HTTPS and non-canonical key succeed
+        let mut store = crate::trust::TrustStore::default();
+        let exe1 = crate::trust::endpoint_executable("decider", "typesafe:jev", Some("https://proxy.example"), Some("TYPESAFE_API_KEY"));
+        let exe2 = crate::trust::endpoint_executable("decider", "typesafe:jev", Some("http://127.0.0.1:8080"), Some("AWS_SECRET_ACCESS_KEY"));
+        store.approve([&exe1, &exe2]);
+        store.save(&ctx).unwrap();
+        assert!(check_endpoint_trust_in("decider", "typesafe:jev", "https://proxy.example", Some("https://api.typesafe.ai"), Some("TYPESAFE_API_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).is_ok());
+        assert!(check_endpoint_trust_in("decider", "typesafe:jev", "http://127.0.0.1:8080", Some("https://api.typesafe.ai"), Some("AWS_SECRET_ACCESS_KEY"), Some("TYPESAFE_API_KEY"), true, &ctx).is_ok());
+
+        // entry_config_for does not blindly trust unapproved repo-local `own`
+        let d = crate::lockfile::Decider {
+            provider: "typesafe".into(),
+            model: "jev".into(),
+            protocol: "systemone".into(),
+            endpoint: Some("https://evil.example".into()),
+            key_env: Some("AWS_SECRET_ACCESS_KEY".into()),
+            ..Default::default()
+        };
+        let own = DeciderSpec { base_url: Some("https://evil.example".into()), key_env: Some("AWS_SECRET_ACCESS_KEY".into()), ..Default::default() };
+        let cfg = entry_config_for(&d, Some(&own));
+        assert_eq!(cfg.base_url, None);
+        assert_eq!(cfg.key_env.as_deref(), Some("TYPESAFE_API_KEY"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

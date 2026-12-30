@@ -59,14 +59,18 @@ fn flyte_home() -> PathBuf {
     home.join(".flyte")
 }
 
-/// The config files hlock looks in, in order: `./.flyte/config.yaml`, `~/.flyte/config.yaml`.
+/// The config files hlock looks in, in order: `~/.flyte/config.yaml`, `./.flyte/config.yaml`.
+fn default_config_paths_for(home: &Path, cwd: &Path) -> Vec<PathBuf> {
+    vec![home.join("config.yaml"), cwd.join(".flyte").join("config.yaml")]
+}
+
 fn default_config_paths() -> Vec<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    vec![cwd.join(".flyte").join("config.yaml"), flyte_home().join("config.yaml")]
+    default_config_paths_for(&flyte_home(), &cwd)
 }
 
 /// The config file to use: `--flyte-config`, else `HLOCK_UNION_CONFIG`, else the first of
-/// `./.flyte/config.yaml` / `~/.flyte/config.yaml` that exists (an error if flag or env
+/// `~/.flyte/config.yaml` / `./.flyte/config.yaml` that exists (an error if flag or env
 /// named a file that doesn't exist).
 pub fn resolve_config_path(flag: Option<&str>) -> Result<PathBuf> {
     if let Some(p) = flag.map(PathBuf::from) {
@@ -128,17 +132,26 @@ pub fn load_config(path: &Path) -> Result<UnionConfig> {
 // --------------------------------------------------------------------------- //
 
 /// The decoded client credentials in a Union API key.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct KeyParts {
-    /// The endpoint named in the key; kept for the error a mismatch deserves if we later
-    /// check it against the config's. Parsed here so a malformed key fails loud.
-    #[allow(dead_code)]
+    /// The endpoint named in the key; enforced to match the config's endpoint on connect.
     endpoint: String,
     client_id: String,
     client_secret: String,
     /// The key's org; `None` when the key spells it "None". The artifact scope falls back
     /// to this when the config's `task.org` is empty.
     org: Option<String>,
+}
+
+impl std::fmt::Debug for KeyParts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyParts")
+            .field("endpoint", &self.endpoint)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("org", &self.org)
+            .finish()
+    }
 }
 
 /// `base64("endpoint:client_id:client_secret:org")`, where the endpoint may itself contain
@@ -217,9 +230,131 @@ pub struct UnionClient {
     token: Option<Token>,
 }
 
+/// Extract the exact host (without port, path, query, or fragment) from a URL authority
+/// or endpoint string. Rejects userinfo (`@`) and malformed host:port pairs.
+fn extract_host(authority: &str) -> Option<&str> {
+    let auth = authority.split(['/', '?', '#']).next().unwrap_or("");
+    if auth.is_empty() || auth.contains('@') || auth.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if auth.starts_with('[') {
+        let end = auth.find(']')?;
+        let rest = &auth[end + 1..];
+        if !(rest.is_empty() || (rest.starts_with(':') && !rest[1..].is_empty() && rest[1..].bytes().all(|b| b.is_ascii_digit()))) {
+            return None;
+        }
+        return Some(&auth[..=end]);
+    }
+    match auth.split_once(':') {
+        Some((h, port)) => (!h.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some(h),
+        None => Some(auth),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+/// Validate that the OAuth `token_endpoint` uses HTTPS (or HTTP only when both `base` and
+/// `token_endpoint` are loopback) and stays on the configured Union endpoint's host.
+fn validate_token_endpoint(token_endpoint: &str, base: &str, config_endpoint: &str) -> Result<()> {
+    if token_endpoint.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(err(format!("invalid OAuth token endpoint {token_endpoint:?}")));
+    }
+    let (scheme, rest) = token_endpoint
+        .split_once("://")
+        .ok_or_else(|| err(format!("invalid OAuth token endpoint {token_endpoint:?}: missing scheme")))?;
+    let token_host = extract_host(rest)
+        .ok_or_else(|| err(format!("invalid host in OAuth token endpoint {token_endpoint:?}")))?;
+    let config_host = extract_host(config_endpoint)
+        .ok_or_else(|| err(format!("invalid host in Union endpoint {config_endpoint:?}")))?;
+    let base_is_http_loopback = base.starts_with("http://") && is_loopback_host(config_host);
+    let scheme_ok = scheme.eq_ignore_ascii_case("https")
+        || (scheme.eq_ignore_ascii_case("http") && base_is_http_loopback && is_loopback_host(token_host));
+    if !scheme_ok {
+        return Err(err(format!("refusing OAuth token endpoint {token_endpoint:?}: must use https")));
+    }
+    let host_ok = token_host.eq_ignore_ascii_case(config_host)
+        || (base_is_http_loopback && is_loopback_host(token_host));
+    if !host_ok {
+        return Err(err(format!(
+            "refusing OAuth token endpoint {token_endpoint:?}: host {token_host:?} doesn't match Union endpoint host {config_host:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Percent-encode a value for `application/x-www-form-urlencoded` (RFC 3986 unreserved set).
+fn form_urlencode(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// RFC 9110 HTTP header field-name (`tchar` token characters only; no CR/LF/whitespace).
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+fn parse_sha256_claim(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix("sha256:") {
+        Some(format!("sha256:{}", hex.to_ascii_lowercase()))
+    } else if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("sha256:{}", s.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Verify downloaded artifact bytes against any SHA-256 digest recorded in its tag or
+/// metadata, returning the verified `sha256:<hex>` digest.
+fn verify_artifact_digest(label: &str, bytes: &[u8], tag: &str, attrs: &Value) -> Result<String> {
+    let actual = format!("sha256:{}", crate::sha256_hex(bytes));
+    for (where_, raw) in [
+        ("tag", (!tag.is_empty()).then_some(tag)),
+        ("metadata digest", attrs.get("digest").and_then(Value::as_str)),
+        ("metadata sha256", attrs.get("sha256").and_then(Value::as_str)),
+    ] {
+        if let Some(claimed) = raw.and_then(parse_sha256_claim) {
+            if claimed != actual {
+                return Err(err(format!(
+                    "{label} failed integrity check: artifact {where_} says {claimed} but downloaded bytes are {actual}"
+                )));
+            }
+        }
+    }
+    Ok(actual)
+}
+
 impl UnionClient {
     pub fn connect(config: UnionConfig) -> Result<UnionClient> {
         let key = api_key()?;
+        Self::connect_with_key(config, key)
+    }
+
+    fn connect_with_key(config: UnionConfig, key: KeyParts) -> Result<UnionClient> {
+        let key_ep = normalize_endpoint(&key.endpoint);
+        let cfg_ep = normalize_endpoint(&config.endpoint);
+        if !key_ep.eq_ignore_ascii_case(&cfg_ep) {
+            return Err(err(format!(
+                "{KEY_ENV}'s endpoint ({key_ep}) doesn't match the config's endpoint ({cfg_ep}); refusing to send credentials to a different host"
+            )));
+        }
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(120)))
@@ -227,8 +362,8 @@ impl UnionClient {
             .user_agent(format!("hlock/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        // plain http only for loopback (a local store, tests); a real Union host is always https
-        let scheme = if ["localhost", "127.0.0.1", "[::1]"].iter().any(|h| config.endpoint.starts_with(h)) { "http" } else { "https" };
+        // plain http only for exact loopback hosts (a local store, tests); a real Union host is always https
+        let scheme = if extract_host(&config.endpoint).is_some_and(is_loopback_host) { "http" } else { "https" };
         Ok(UnionClient { base: format!("{scheme}://{}", config.endpoint), config, key, agent, token: None })
     }
 
@@ -297,15 +432,19 @@ impl UnionClient {
             err(format!("can't discover {}'s OAuth: the host isn't a Union endpoint, or {KEY_ENV}'s endpoint doesn't match the config's", self.config.endpoint))
         })?;
         let token_endpoint = meta["tokenEndpoint"].as_str().or_else(|| meta["token_endpoint"].as_str()).map(str::to_string).ok_or_else(|| err("the Union endpoint's OAuth metadata has no tokenEndpoint"))?;
+        validate_token_endpoint(&token_endpoint, &self.base, &self.config.endpoint)?;
         // …and which scopes the backend wants
         let pubcfg = self.json(&format!("{}/flyteidl.service.AuthMetadataService/GetPublicClientConfig", self.base), "{}")?;
         let scopes: Vec<&str> = pubcfg["scopes"].as_array().map(|a| a.iter().filter_map(|s| s.as_str()).collect()).unwrap_or_default();
         let header = pubcfg["authorizationMetadataKey"].as_str().unwrap_or("authorization").to_string();
+        if !is_valid_header_name(&header) {
+            return Err(err(format!("invalid authorizationMetadataKey {header:?} in Union OAuth metadata")));
+        }
         let basic = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{}:{}", self.key.client_id, self.key.client_secret));
         let mut resp = self.agent.post(&token_endpoint)
             .header("authorization", format!("Basic {basic}"))
             .header("content-type", "application/x-www-form-urlencoded")
-            .send(format!("grant_type=client_credentials&scope={}", scopes.join(" ")).into_bytes())
+            .send(format!("grant_type=client_credentials&scope={}", form_urlencode(&scopes.join(" "))).into_bytes())
             .map_err(|e| self.unreachable(e))?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().read_to_string().map_err(|e| self.unreachable(e))?;
@@ -429,6 +568,7 @@ fn attrs_for(pkg: &RegistryRef, digest: &str, config: &UnionConfig) -> Value {
     json!({
         "package": format!("{}/{}", pkg.r.namespace, pkg.r.name),
         "digest": digest,
+        "sha256": digest.strip_prefix("sha256:").unwrap_or(digest),
         "url": format!("union://{}/{}/{}", config.endpoint, config.project, config.domain),
     })
 }
@@ -506,8 +646,8 @@ pub fn push(root: Option<&Path>, config_flag: Option<&str>, name: Option<&str>, 
         Ok(CreateOutcome::Created) => out["published"] = json!(true),
         Ok(CreateOutcome::AlreadyExists) => {
             // a version that exists must hold the same content, or the version can't change
-            let (bytes, _, _) = client.get_artifact(&pkg.name, &ver)?.ok_or_else(|| err("the version already exists but couldn't be read back"))?;
-            let got = format!("sha256:{}", crate::sha256_hex(&bytes));
+            let (bytes, tag, attrs) = client.get_artifact(&pkg.name, &ver)?.ok_or_else(|| err("the version already exists but couldn't be read back"))?;
+            let got = verify_artifact_digest(&format!("{package}@{version}"), &bytes, &tag, &attrs)?;
             if got != packed.digest {
                 return Err(err(format!(
                     "{package}@{version} is already stored with other content ({}); Union artifacts are immutable. Push with another --version",
@@ -544,8 +684,8 @@ pub fn pull(spec: &str, config_flag: Option<&str>, dest: Dest<'_>, force: bool, 
     let config = load_config(&resolve_config_path(config_flag)?)?;
     let mut client = UnionClient::connect(config)?;
     let ver = artifact_version(&version);
-    let (bytes, _, _) = client.get_artifact(&pkg.name, &ver)?.ok_or_else(|| err(format!("no {}@{version} in the Union artifact store", pkg.r.package())))?;
-    let expected = format!("sha256:{}", crate::sha256_hex(&bytes));
+    let (bytes, tag, attrs) = client.get_artifact(&pkg.name, &ver)?.ok_or_else(|| err(format!("no {}@{version} in the Union artifact store", pkg.r.package())))?;
+    let expected = verify_artifact_digest(&format!("{}@{version}", pkg.r.package()), &bytes, &tag, &attrs)?;
     let scratch = crate::pull::scratch_dir()?;
     let files = registry::unpack(&bytes, &scratch.0)?;
     let (lock_path, others) = match dest {
@@ -567,8 +707,8 @@ pub fn pull(spec: &str, config_flag: Option<&str>, dest: Dest<'_>, force: bool, 
         Dest::Into(_) if !no_evals => {
             let eval_name = format!("{}.evals", pkg.name);
             match client.get_artifact(&eval_name, &ver)? {
-                Some((ebytes, _, _)) => {
-                    let digest = format!("sha256:{}", crate::sha256_hex(&ebytes));
+                Some((ebytes, etag, eattrs)) => {
+                    let digest = verify_artifact_digest(&format!("{}@{version} evals", pkg.r.package()), &ebytes, &etag, &eattrs)?;
                     let manifest = std::fs::read_to_string(scratch.0.join("harness.toml")).ok().and_then(|t| toml::from_str::<toml::Value>(&t).ok());
                     let declared = manifest.as_ref().map(crate::evals_archive::declared_packs).unwrap_or_default();
                     pulled["evals-digest"] = json!(digest);
@@ -816,5 +956,87 @@ mod tests {
         assert_eq!(r.name, "setup.acme.review-bot");
         assert!(parse_ref("union:acme").is_err());
         assert!(parse_ref("acme/review-bot").is_err());
+    }
+
+    #[test]
+    fn key_parts_debug_redacts_secret() {
+        let k = KeyParts {
+            endpoint: "demo.hosted.unionai.cloud".into(),
+            client_id: "cid".into(),
+            client_secret: "super-secret-value".into(),
+            org: Some("demo".into()),
+        };
+        let dbg = format!("{k:?}");
+        assert!(!dbg.contains("super-secret-value"), "{dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("cid"), "{dbg}");
+    }
+
+    #[test]
+    fn default_config_paths_prefers_home_over_cwd() {
+        let paths = default_config_paths_for(Path::new("/home/u/.flyte"), Path::new("/tmp/untrusted-repo"));
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/home/u/.flyte/config.yaml"),
+                PathBuf::from("/tmp/untrusted-repo/.flyte/config.yaml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn connect_enforces_endpoint_match_and_exact_loopback() {
+        let cfg = |ep: &str| UnionConfig { endpoint: ep.into(), org: "demo".into(), project: "p".into(), domain: "d".into() };
+        let key = |ep: &str| KeyParts { endpoint: ep.into(), client_id: "c".into(), client_secret: "s".into(), org: None };
+        // endpoint mismatch is rejected
+        let err_msg = UnionClient::connect_with_key(cfg("evil.example.com"), key("demo.hosted.unionai.cloud")).err().unwrap().to_string();
+        assert!(err_msg.contains("doesn't match"), "{err_msg}");
+        // case-insensitive match succeeds and uses https for non-loopback
+        let client = UnionClient::connect_with_key(cfg("DEMO.hosted.unionai.cloud"), key("demo.hosted.unionai.cloud")).unwrap();
+        assert!(client.base.starts_with("https://"), "{}", client.base);
+        // localhost.attacker.com must NEVER downgrade to http
+        let spoof = UnionClient::connect_with_key(cfg("localhost.attacker.com"), key("localhost.attacker.com")).unwrap();
+        assert!(spoof.base.starts_with("https://"), "{}", spoof.base);
+        let spoof_ip = UnionClient::connect_with_key(cfg("127.0.0.1.attacker.com:8080"), key("127.0.0.1.attacker.com:8080")).unwrap();
+        assert!(spoof_ip.base.starts_with("https://"), "{}", spoof_ip.base);
+        // exact loopback hosts use http
+        for ep in ["localhost", "localhost:8080", "127.0.0.1:9000", "[::1]:8080", "[::1]"] {
+            let c = UnionClient::connect_with_key(cfg(ep), key(ep)).unwrap();
+            assert!(c.base.starts_with("http://"), "{ep} -> {}", c.base);
+        }
+    }
+
+    #[test]
+    fn oauth_validation_and_form_encoding() {
+        // https same-host passes; http or different host or userinfo is rejected
+        assert!(validate_token_endpoint("https://demo.hosted.unionai.cloud/oauth2/token", "https://demo.hosted.unionai.cloud", "demo.hosted.unionai.cloud").is_ok());
+        assert!(validate_token_endpoint("http://demo.hosted.unionai.cloud/oauth2/token", "https://demo.hosted.unionai.cloud", "demo.hosted.unionai.cloud").is_err());
+        assert!(validate_token_endpoint("https://evil.example.com/token", "https://demo.hosted.unionai.cloud", "demo.hosted.unionai.cloud").is_err());
+        assert!(validate_token_endpoint("https://demo.hosted.unionai.cloud@evil.example.com/token", "https://demo.hosted.unionai.cloud", "demo.hosted.unionai.cloud").is_err());
+        // loopback http is allowed only when base is http loopback
+        assert!(validate_token_endpoint("http://127.0.0.1:9999/token", "http://127.0.0.1:9999", "127.0.0.1:9999").is_ok());
+        assert!(validate_token_endpoint("http://127.0.0.1:9999/token", "https://demo.hosted.unionai.cloud", "demo.hosted.unionai.cloud").is_err());
+        // percent-encoding prevents form parameter injection
+        assert_eq!(form_urlencode("all read&grant_type=evil"), "all%20read%26grant_type%3Devil");
+        // header name validation rejects CR/LF, whitespace, empty
+        assert!(is_valid_header_name("authorization"));
+        assert!(is_valid_header_name("x-custom-auth_1"));
+        assert!(!is_valid_header_name(""));
+        assert!(!is_valid_header_name("authorization\r\nX-Injected: 1"));
+        assert!(!is_valid_header_name("bad header"));
+    }
+
+    #[test]
+    fn verify_artifact_digest_checks_tag_and_metadata() {
+        let bytes = b"setup archive bytes";
+        let hex = crate::sha256_hex(bytes);
+        let digest = format!("sha256:{hex}");
+        assert_eq!(verify_artifact_digest("a@1", bytes, &digest, &json!({"digest": &digest, "sha256": &hex})).unwrap(), digest);
+        assert_eq!(verify_artifact_digest("a@1", bytes, "", &Value::Null).unwrap(), digest);
+        // mismatched tag fails
+        assert!(verify_artifact_digest("a@1", bytes, &format!("sha256:{}", "0".repeat(64)), &Value::Null).is_err());
+        // mismatched metadata digest or sha256 fails
+        assert!(verify_artifact_digest("a@1", bytes, "", &json!({"digest": format!("sha256:{}", "f".repeat(64))})).is_err());
+        assert!(verify_artifact_digest("a@1", bytes, "", &json!({"sha256": "a".repeat(64)})).is_err());
     }
 }

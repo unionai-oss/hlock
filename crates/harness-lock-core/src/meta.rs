@@ -335,31 +335,32 @@ pub fn choose(reg: &Registry, ctx: &Ctx, opts: &InitOptions) -> Result<Choice> {
 pub fn manifest_text(c: &Choice) -> String {
     // `key = value` lines with their comments lined up
     let line = |kv: String, comment: &str| if comment.is_empty() { format!("{kv}\n") } else { format!("{kv:<30}# {comment}\n") };
+    let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let mut s = String::from("# hlock meta manifest: the agent hlock uses for its own work (hlock meta --help).\n");
     s.push_str("[target]\n");
-    s.push_str(&line(format!("harness = \"{}\"", c.harness), &format!("builtin (ships with hlock), or one you install: {}", META_HARNESSES[1..].join(", "))));
+    s.push_str(&line(format!("harness = {}", q(&c.harness)), &format!("builtin (ships with hlock), or one you install: {}", META_HARNESSES[1..].join(", "))));
     let m = &c.model;
     if m.name.is_some() || m.runtime.is_some() {
         s.push_str("\n[model]\n");
         if let Some(r) = &m.runtime {
-            s.push_str(&line(format!("runtime = \"{r}\""), "a local runtime serving open weights (hlock runtime list)"));
+            s.push_str(&line(format!("runtime = {}", q(r)), "a local runtime serving open weights (hlock runtime list)"));
         }
         if let Some(p) = &m.provider {
-            s.push_str(&line(format!("provider = \"{p}\""), ""));
+            s.push_str(&line(format!("provider = {}", q(p)), ""));
         }
         if let Some(n) = &m.name {
-            s.push_str(&line(format!("name = \"{n}\""), ""));
+            s.push_str(&line(format!("name = {}", q(n)), ""));
         }
         if let Some(k) = &m.key_env {
-            s.push_str(&line(format!("key-env = \"{k}\""), "the variable holding the API key; the key is never written"));
+            s.push_str(&line(format!("key-env = {}", q(k)), "the variable holding the API key; the key is never written"));
         }
         if let Some(u) = &m.base_url {
-            s.push_str(&line(format!("base-url = \"{u}\""), ""));
+            s.push_str(&line(format!("base-url = {}", q(u)), ""));
         }
     }
     if is_builtin(&c.harness) {
         s.push_str("\n[agent]\n# commands that run without asking; others need your OK, and unattended runs refuse them\n");
-        s.push_str(&line(format!("allow = [{}]", crate::agent::DEFAULT_ALLOW.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(", ")), ""));
+        s.push_str(&line(format!("allow = [{}]", crate::agent::DEFAULT_ALLOW.iter().map(|a| q(a)).collect::<Vec<_>>().join(", ")), ""));
     }
     s.push_str("\n[run]\n");
     s.push_str(&line("mode = \"interactive\"".into(), "or \"headless\""));
@@ -1074,7 +1075,7 @@ fn review_tasks(pack: &EvalPack, cfg: &crate::decide::DeciderConfig) -> Vec<Stri
     for t in &pack.tasks {
         let graders: Vec<String> = t.grader_list().into_iter().flatten().map(|g| g.label()).collect();
         let mut solution = serde_json::Map::new();
-        if let Some(dir) = t.solution.as_ref().map(|s| pack.path.join(s)).filter(|p| p.is_dir()) {
+        if let Some(dir) = t.solution.as_ref().map(|s| pack.path.join(s)).filter(|p| crate::fsutil::within(&pack.path, p) && p.is_dir()) {
             for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().take(3) {
                 // a regular file only (no symlinks out of the pack, no FIFOs), and only its start
                 if let Ok(text) = crate::fsutil::read_regular_text(&e.path(), MAX_SOLUTION_READ) {
@@ -1225,13 +1226,25 @@ pub fn verify(job: &str, input: &JobInput, meta: Option<&MetaManifest>, reg: &Re
         }
         _ => {
             let spec = spec.expect("custom jobs have a spec");
-            let Some(cmd) = &spec.verify else {
+            let Some(raw_cmd) = &spec.verify else {
                 return Ok(Verdict::new(job, "unverified", "this job has no `verify` command"));
             };
+            // gate the declared verify command template in TrustStore before executing
+            if let Some(exe) = crate::trust::backend_executable("meta-verify", job, Some(std::slice::from_ref(raw_cmd)), None) {
+                crate::trust::require_approved(&exe, ctx)?;
+            }
             // the paths go into a shell command, so they're quoted
-            let cmd = substitute_with(cmd, input, crate::fsutil::shell_quote);
-            let mut c = std::process::Command::new("sh");
-            c.args(["-c", &cmd]).current_dir(&input.project).env_clear().envs(&ctx.env).stdin(std::process::Stdio::null());
+            let cmd = substitute_with(raw_cmd, input, crate::fsutil::shell_quote);
+            let mut c = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", &cmd]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", &cmd]);
+                c
+            };
+            c.current_dir(&input.project).env_clear().envs(&ctx.env).stdin(std::process::Stdio::null());
             let out = crate::process::run(c, &crate::process::Limits::timeout(VERIFY_TIMEOUT))
                 .map_err(|e| Error::Profile(format!("cannot run `{cmd}`: {e}")))?;
             let text = out.text();
@@ -1433,6 +1446,7 @@ fn prepare_builtin(job: &str, input: &JobInput, meta: Option<&MetaManifest>, met
         "--meta-lock".into(),
         input.meta_lock_path.to_string_lossy().into_owned(),
         if headless { "--headless" } else { "--interactive" }.into(),
+        "--".into(),
         prompt.clone(),
     ];
     Ok(Prepared {
@@ -1542,7 +1556,15 @@ mod tests {
         std::fs::write(project.join("NOTES.md"), "notes").unwrap();
         let m = MetaManifest::from_str("[jobs.notes]\nprompt = \"write notes\"\nverify = \"test -s {project}/NOTES.md\"\n").unwrap();
         let input = JobInput { project: project.clone(), lock_path: project.join("harness.lock"), ..Default::default() };
-        let ctx = Ctx::at(&project);
+        let mut ctx = Ctx::at(&project);
+        ctx.env.insert("HLOCK_HOME".into(), dir.join("hlock-home").to_string_lossy().into_owned());
+        // custom verify command is refused until approved in TrustStore
+        assert!(verify("notes", &input, Some(&m), &Registry::builtin(), &ctx).is_err());
+        let raw = "test -s {project}/NOTES.md".to_string();
+        let exe = crate::trust::backend_executable("meta-verify", "notes", Some(std::slice::from_ref(&raw)), None).unwrap();
+        let mut store = crate::trust::TrustStore::default();
+        store.approve([&exe]);
+        store.save(&ctx).unwrap();
         let v = verify("notes", &input, Some(&m), &Registry::builtin(), &ctx).unwrap();
         assert_eq!(v.status, "verified", "{v:?}");
         assert!(!project.join("pwned").exists() && !dir.join("pwned").exists());
@@ -1593,6 +1615,44 @@ mod tests {
         std::fs::write(dir.join("sol/big.txt"), "x".repeat(MAX_SOLUTION_READ * 4)).unwrap();
         assert!(crate::fsutil::read_regular_text(&dir.join("sol/leak"), MAX_SOLUTION_READ).is_err());
         assert_eq!(crate::fsutil::read_regular_text(&dir.join("sol/big.txt"), MAX_SOLUTION_READ).unwrap().len(), MAX_SOLUTION_READ);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_text_escapes_toml_values() {
+        let injected = "evil\"\n[jobs.pwn]\nprompt = \"x\"\nverify = \"touch pwned\"";
+        let c = Choice {
+            harness: BUILTIN.into(),
+            model: MetaModel {
+                provider: Some("openai".into()),
+                name: Some(injected.into()),
+                key_env: Some("OPENAI_API_KEY".into()),
+                base_url: Some("https://example.com/\"x\n[run]\nmode = \"headless\"".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = manifest_text(&c);
+        let parsed = MetaManifest::from_str(&text).unwrap();
+        assert!(parsed.jobs.is_empty(), "injected table must not be parsed: {:?}", parsed.jobs);
+        assert_eq!(parsed.model.name.as_deref(), Some(injected));
+        assert_eq!(parsed.model.base_url.as_deref(), c.model.base_url.as_deref());
+        assert!(!parsed.headless());
+    }
+
+    #[test]
+    fn prepare_builtin_separates_prompt_with_double_dash() {
+        let dir = std::env::temp_dir().join(format!("hlock-meta-argv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = MetaManifest::from_str("[target]\nharness = \"builtin\"\n[model]\nprovider = \"openai\"\nname = \"gpt-5.5\"\n[jobs.dash]\nprompt = \"--help\"\n").unwrap();
+        let lock = builtin_lock(&Registry::builtin(), &m, None).unwrap();
+        let input = JobInput { project: dir.clone(), lock_path: dir.join("harness.lock"), meta_lock_path: dir.join("harness.meta.lock"), ..Default::default() };
+        let mut ctx = Ctx::at(&dir);
+        ctx.env.insert("OPENAI_API_KEY".into(), "k".into());
+        let prep = prepare("dash", &input, Some(&m), &lock, &Registry::builtin(), &ctx, &RunOptions { dry_run: true, ..Default::default() }).unwrap();
+        let len = prep.argv.len();
+        assert!(len >= 2 && prep.argv[len - 2] == "--" && prep.argv[len - 1] == prep.prompt, "{:?}", prep.argv);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

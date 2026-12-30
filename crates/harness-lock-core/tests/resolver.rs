@@ -265,8 +265,14 @@ fn thresholds_multiply_the_stacks_and_judging_costs_reach_the_evidence() {
     fs::create_dir_all(root.join("t/solution")).unwrap();
     fs::write(root.join("t/prompt.md"), "Write s.md.\n").unwrap();
     fs::write(root.join("t/solution/s.md"), "x\n").unwrap();
-    // a judge on TypeSafe's price list, served by the fake
+    // a judge on TypeSafe's price list, served by the fake (approve custom key-env in isolated TrustStore)
+    let hlock_home = root.join("hlock-home");
+    std::env::set_var("HLOCK_HOME", &hlock_home);
     std::env::set_var("HLOCK_TEST_TYPESAFE_KEY", "k");
+    let exe = harness_lock_core::trust::endpoint_executable("decider", "typesafe:jev-1.13.0", Some(&url), Some("HLOCK_TEST_TYPESAFE_KEY"));
+    let mut store = harness_lock_core::trust::TrustStore::default();
+    store.approve([&exe]);
+    store.save(&harness_lock_core::profiles::Ctx::from_process()).unwrap();
     fs::write(root.join("pack.toml"), format!(
         "[pack]\nname = \"t/thr\"\nversion = \"0.1.0\"\ndomain = \"demo\"\n\n[pack.judge]\nmodel = \"typesafe:jev-1.13.0\"\nbase-url = \"{url}\"\nkey-env = \"HLOCK_TEST_TYPESAFE_KEY\"\n\n[[task]]\nid = \"t\"\nprompt = \"t/prompt.md\"\nsolution = \"t/solution/\"\nexpected = {{ artifacts = [\"s.md\"] }}\ngraders = [{{ type = \"judge\", criteria = [\"Is there\"] }}]\n"
     )).unwrap();
