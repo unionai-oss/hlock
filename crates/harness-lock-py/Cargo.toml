@@ -27,3 +27,6 @@ default = []
 # Build the release extension module as the `hlock._hlock` extension module.
 [package.metadata.maturin]
 python-source = "."
+
+[lints]
+workspace = true

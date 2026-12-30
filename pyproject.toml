@@ -80,6 +80,7 @@ manifest-path = "crates/harness-lock-py/Cargo.toml"
 module-name = "hlock._hlock"
 python-source = "."
 python-packages = ["harness_lock"]
+exclude = ["python-legacy/**"]
 
 [tool.uv]
 # Rebuild the Rust extension on `uv sync` / `uv run` whenever Rust sources change.

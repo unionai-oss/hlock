@@ -51,3 +51,6 @@ default = []
 # Uses https://github.com/flyteorg/flyte-sdk-rs for durable, traced trial
 # execution on a Flyte backend.
 flyte = ["dep:flyte"]
+
+[lints]
+workspace = true
