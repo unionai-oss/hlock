@@ -101,21 +101,43 @@ def available() -> dict[str, str]:
 
 def _import(spec: str):
     module, _, attr = spec.partition(":")
+    if not module or not attr:
+        raise ValueError(f"invalid backend spec {spec!r}: expected 'module:attr'")
     obj = importlib.import_module(module)
     for part in filter(None, attr.split(".")):
         obj = getattr(obj, part)
     return obj
 
 
-def load(name: str, object: str | None = None) -> Backend:
+def _require_trust(name: str, object: str | None) -> None:
+    """Gate manifest-specified ``module:attr`` backend objects through the trust store."""
+    if not object or object in BUILTIN.values():
+        return
+    try:
+        from hlock._hlock import trust_require_executable
+    except ImportError:
+        return
+    try:
+        trust_require_executable("backend", name, None, object)
+    except ValueError as exc:
+        raise BackendError(str(exc)) from exc
+
+
+def load(name: str, object: str | None = None, *, check_trust: bool = False) -> Backend:
     """The backend ``object`` (``module:attr``) names, else the built-in or entry point
-    called ``name``. A class is instantiated with no arguments."""
+    called ``name``. A class is instantiated with no arguments.
+
+    When ``check_trust`` is true (CLI and worker invocations), a non-built-in
+    ``object`` must be approved in ``~/.hlock/trust.toml`` before it is imported.
+    """
     spec = object or BUILTIN.get(name) or _entry_points().get(name)
     if spec is None:
         raise BackendError(
             f"no backend named {name!r}: not built in, not in [backends], no hlock-backend-{name} on PATH, "
             f"and no {GROUP!r} entry point (see Backends)"
         )
+    if check_trust:
+        _require_trust(name, object)
     try:
         obj = _import(spec)
     except Exception as exc:

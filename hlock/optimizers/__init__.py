@@ -78,15 +78,35 @@ def available() -> dict[str, str]:
     return {**_entry_points(), **BUILTIN}
 
 
-def load(name: str, object: str | None = None) -> Optimizer:
+def _require_trust(name: str, command: list[str] | None = None, object: str | None = None) -> None:
+    """Gate manifest-specified optimizer commands and ``module:attr`` objects through the trust store."""
+    if not command and (not object or object in BUILTIN.values()):
+        return
+    try:
+        from hlock._hlock import trust_require_executable
+    except ImportError:
+        return
+    try:
+        trust_require_executable("optimizer", name, command, object)
+    except ValueError as exc:
+        raise OptimizerError(str(exc)) from exc
+
+
+def load(name: str, object: str | None = None, *, check_trust: bool = False) -> Optimizer:
     """The optimizer ``object`` (``module:attr``) names, else the built-in or entry point
-    called ``name``. A class is instantiated with no arguments."""
+    called ``name``. A class is instantiated with no arguments.
+
+    When ``check_trust`` is true (CLI and worker invocations), a non-built-in
+    ``object`` must be approved in ``~/.hlock/trust.toml`` before it is imported.
+    """
     spec = object or BUILTIN.get(name) or _entry_points().get(name)
     if spec is None:
         raise OptimizerError(
             f"no optimizer named {name!r}: not built in, not in [optimizers], no hlock-optimizer-{name} on PATH, "
             f"and no {GROUP!r} entry point (see Optimizers)"
         )
+    if check_trust:
+        _require_trust(name, object=object)
     try:
         obj = _import(spec)
     except Exception as exc:
@@ -116,13 +136,16 @@ def _run_command(argv: list[str], request: dict) -> dict:
     return out.get("result") or {}
 
 
-def run(request: dict) -> dict:
+def run(request: dict, *, check_trust: bool = False) -> dict:
     """Run the optimizer a ``harness.optimize`` request names, and return its result."""
     spec = request.get("optimizer") or {}
     name = spec.get("name") or "hlock"
     if spec.get("command"):
-        return _run_command(list(spec["command"]), request)
-    result = load(name, spec.get("object")).optimize(request)
+        argv = list(spec["command"])
+        if check_trust:
+            _require_trust(name, command=argv)
+        return _run_command(argv, request)
+    result = load(name, spec.get("object"), check_trust=check_trust).optimize(request)
     if not isinstance(result, dict):
         raise OptimizerError(f"optimizer {name!r} returned no result")
     return result

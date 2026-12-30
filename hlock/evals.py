@@ -217,8 +217,12 @@ def templates() -> list[Template]:
     return list(TEMPLATES.values())
 
 
+def _toml_str(s: str) -> str:
+    return json.dumps(s)  # a JSON string is a valid TOML basic string
+
+
 def _toml_list(items) -> str:
-    return "[" + ", ".join(f'"{i}"' for i in items) + "]"
+    return "[" + ", ".join(_toml_str(str(i)) for i in items) + "]"
 
 
 # A decision model: it answers each criterion as a yes/no question, cheaply. A local Kev
@@ -230,14 +234,14 @@ def _header(name: str, domain: str, comment: str, judge: bool = False) -> str:
     head = f"""# {comment}
 # Format: https://docs.hlock.ai/guides/eval-packs/
 [pack]
-name = "{name}"
+name = {_toml_str(name)}
 version = "0.1.0"        # bump it whenever the tasks change
-domain = "{domain}"
+domain = {_toml_str(domain)}
 """
     if judge:
         head += f"""
 [pack.judge]             # scores judge: graders; reads TYPESAFE_API_KEY (harness.toml [evals.judge] overrides it)
-model = "{JUDGE_MODEL}"
+model = {_toml_str(JUDGE_MODEL)}
 """
     return head
 
@@ -390,25 +394,25 @@ def _template_files(tpl: Template, name: str, n_tasks: int) -> dict[str, str]:
             "",
             "[[task]]",
             f"# {PLACEHOLDER}: {slot.title.lower()}. Rename the id to say what it is, e.g. \"{slot.kind}_<topic>\".",
-            f'id = "{tid}"',
-            f'prompt = "{tid}/prompt.md"',
+            f"id = {_toml_str(tid)}",
+            f"prompt = {_toml_str(f'{tid}/prompt.md')}",
         ]
         if slot.fixtures:
-            lines.append(f'fixtures = "{tid}/workspace/"')
+            lines.append(f"fixtures = {_toml_str(f'{tid}/workspace/')}")
             files[f"{tid}/workspace/.gitkeep"] = ""
         grader_file = f"{tid}/check.py" if slot.grader == "tests" else f"{tid}/rubric.md"
         what = ("the file a successful run leaves in the workspace, and the check in" if slot.artifact
                 else "the agent changes files in place; write the check in")
         lines += [
-            f'solution = "{tid}/solution/"',
+            f"solution = {_toml_str(f'{tid}/solution/')}",
             f"tools = {_toml_list(slot.tools)}",
             f"# {PLACEHOLDER}: {what} {grader_file}.",
         ]
         if slot.artifact:
-            lines.append(f'expected = {{ artifacts = ["{slot.artifact}"] }}')
+            lines.append(f"expected = {{ artifacts = [{_toml_str(slot.artifact)}] }}")
         lines += [
-            f'graders = ["{slot.grader}:{grader_file}"]',
-            f'tags = ["{slot.kind.replace("_", "-")}"]',
+            f"graders = [{_toml_str(f'{slot.grader}:{grader_file}')}]",
+            f"tags = [{_toml_str(slot.kind.replace('_', '-'))}]",
             f"timeout-seconds = {slot.timeout}",
         ]
         blocks.append("\n".join(lines) + "\n")
@@ -543,10 +547,6 @@ def _artifacts(session, project: Path) -> list[str]:
         if not rel.startswith((".git/", ".hlock/")) and rel not in out:
             out.append(rel)
     return out[:3]
-
-
-def _toml_str(s: str) -> str:
-    return json.dumps(s)  # a JSON string is a valid TOML basic string
 
 
 # What a decision model asks about each request when drafting (`review` below).

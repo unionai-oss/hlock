@@ -62,6 +62,8 @@ fn json_arg_err(what: &str, e: serde_json::Error) -> PyErr {
 
 /// How often a long call checks for Ctrl-C.
 const SIGNAL_POLL: Duration = Duration::from_millis(100);
+/// Grace period after `stop_all()` to join the worker thread cleanly on Ctrl-C.
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 /// Wait up to [`SIGNAL_POLL`] for a result, without the GIL. (A `Receiver` isn't `Sync`,
 /// so it moves through `allow_threads` and back.)
@@ -71,10 +73,11 @@ fn wait<T: Send>(py: Python<'_>, rx: mpsc::Receiver<T>) -> (Result<T, mpsc::Recv
 
 /// Run `work` on its own thread, without the GIL, and wait for it while checking for
 /// Ctrl-C. On KeyboardInterrupt (or another signal handler's exception), stop every
-/// child process the core is waiting on, so the work ends promptly, and raise it.
+/// child process the core is waiting on, wait briefly so the worker thread can unwind
+/// and be joined cleanly instead of orphaned, and raise it.
 fn interruptible<T: Send + 'static>(py: Python<'_>, work: impl FnOnce() -> PyResult<T> + Send + 'static) -> PyResult<T> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let _ = tx.send(work());
     });
     let mut rx = rx;
@@ -82,14 +85,24 @@ fn interruptible<T: Send + 'static>(py: Python<'_>, work: impl FnOnce() -> PyRes
         let got;
         (got, rx) = wait(py, rx);
         match got {
-            Ok(r) => return r,
+            Ok(r) => {
+                let _ = py.allow_threads(|| handle.join());
+                return r;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Err(e) = py.check_signals() {
                     core::process::stop_all();
+                    let finished = py.allow_threads(move || rx.recv_timeout(CANCEL_GRACE).is_ok());
+                    if finished {
+                        let _ = py.allow_threads(|| handle.join());
+                    }
                     return Err(e);
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(HarnessLockError::new_err("hlock's core stopped unexpectedly (a panic); please report it")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = py.allow_threads(|| handle.join());
+                return Err(HarnessLockError::new_err("hlock's core stopped unexpectedly (a panic); please report it"));
+            }
         }
     }
 }
@@ -107,8 +120,11 @@ pub struct PyManifest {
 #[pymethods]
 impl PyManifest {
     #[staticmethod]
-    fn load(path: &str) -> PyResult<PyManifest> {
-        core::Manifest::load(Path::new(path)).map(|inner| PyManifest { inner }).map_err(py_err)
+    fn load(py: Python<'_>, path: &str) -> PyResult<PyManifest> {
+        let p = PathBuf::from(path);
+        py.allow_threads(move || core::Manifest::load(&p))
+            .map(|inner| PyManifest { inner })
+            .map_err(py_err)
     }
 
     #[staticmethod]
@@ -162,7 +178,7 @@ impl PyManifest {
     }
 
     fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.evals).map_err(|e| py_err(e.into()))
+        serde_json::to_string(&self.inner).map_err(|e| py_err(e.into()))
     }
 }
 
@@ -386,8 +402,11 @@ pub struct PyLockfile {
 #[pymethods]
 impl PyLockfile {
     #[staticmethod]
-    fn load(path: &str) -> PyResult<PyLockfile> {
-        core::Lockfile::load(Path::new(path)).map(|inner| PyLockfile { inner }).map_err(py_err)
+    fn load(py: Python<'_>, path: &str) -> PyResult<PyLockfile> {
+        let p = PathBuf::from(path);
+        py.allow_threads(move || core::Lockfile::load(&p))
+            .map(|inner| PyLockfile { inner })
+            .map_err(py_err)
     }
 
     fn summary(&self) -> String {
@@ -529,18 +548,30 @@ fn resolve(
         let mut resolver = core::Resolver::with_backend(core_manifest, &wd, backend);
         resolver.harness_override = harness;
         resolver.use_cache = !no_cache;
+        let cb_err: std::sync::Arc<std::sync::Mutex<Option<PyErr>>> = std::sync::Arc::new(std::sync::Mutex::new(None));
         if let Some(f) = on_event {
+            let cb_err = cb_err.clone();
             if let Ok(mut slot) = resolver.on_event.lock() {
                 *slot = Some(Box::new(move |e: serde_json::Value| {
+                    if cb_err.lock().map(|g| g.is_some()).unwrap_or(false) {
+                        return;
+                    }
                     Python::with_gil(|py| {
                         if let Err(err) = f.call1(py, (e.to_string(),)) {
-                            err.print(py);
+                            if let Ok(mut first) = cb_err.lock() {
+                                first.get_or_insert(err);
+                            }
+                            core::process::stop_all();
                         }
                     })
                 }));
             }
         }
-        let mut lf = resolver.resolve_lock().map_err(py_err)?;
+        let resolved = resolver.resolve_lock().map_err(py_err);
+        if let Some(err) = cb_err.lock().ok().and_then(|mut g| g.take()) {
+            return Err(err);
+        }
+        let mut lf = resolved?;
         // the pins `hlock add` and `hlock sync` recorded stay; only the stack is resolved
         if let Ok(prev) = core::Lockfile::load(&lock) {
             lf.keep_declared(&prev);
@@ -558,34 +589,38 @@ fn resolve(
 fn resolve_plan(py: Python<'_>, manifest: Option<PyObject>, backend: Option<String>, workdir: Option<String>, harness: Option<String>) -> PyResult<String> {
     let core_manifest = resolve_manifest(py, manifest, backend.as_deref())?;
     let wd = workdir.map(PathBuf::from).unwrap_or_else(|| core_manifest.root().join(".hlock"));
-    let backend = core::Backend::resolve(&core_manifest, None).map_err(py_err)?;
-    let mut resolver = core::Resolver::with_backend(core_manifest, &wd, backend);
-    resolver.harness_override = harness;
-    let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let sink = notes.clone();
-    if let Ok(mut slot) = resolver.on_event.lock() {
-        *slot = Some(Box::new(move |e: serde_json::Value| {
-            if let (Some(t), Ok(mut n)) = (e["text"].as_str(), sink.lock()) {
-                n.push(t.to_string());
-            }
-        }));
-    }
-    let mut plan = resolver.plan().map_err(py_err)?;
-    plan["notes"] = serde_json::json!(notes.lock().map(|n| n.clone()).unwrap_or_default());
-    Ok(json_str(plan))
+    interruptible(py, move || {
+        let backend = core::Backend::resolve(&core_manifest, None).map_err(py_err)?;
+        let mut resolver = core::Resolver::with_backend(core_manifest, &wd, backend);
+        resolver.harness_override = harness;
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = notes.clone();
+        if let Ok(mut slot) = resolver.on_event.lock() {
+            *slot = Some(Box::new(move |e: serde_json::Value| {
+                if let (Some(t), Ok(mut n)) = (e["text"].as_str(), sink.lock()) {
+                    n.push(t.to_string());
+                }
+            }));
+        }
+        let mut plan = resolver.plan().map_err(py_err)?;
+        plan["notes"] = serde_json::json!(notes.lock().map(|n| n.clone()).unwrap_or_default());
+        Ok(json_str(plan))
+    })
 }
 
 /// Adopt the tune lock at `path` as the lock at `lock`, keeping the old one as
 /// `<lock>.prev` (`hlock tune apply`). Returns the `.prev` path, or None.
 #[pyfunction]
 #[pyo3(signature = (path="harness.tune.lock".to_string(), lock="harness.lock".to_string(), manifest=None))]
-fn tune_apply(path: String, lock: String, manifest: Option<String>) -> PyResult<Option<String>> {
-    let m = match manifest.as_deref().map(Path::new).filter(|p| p.is_file()) {
-        Some(p) => Some(core::Manifest::load(p).map_err(py_err)?),
-        None => None,
-    };
-    let prev = core::ops::tune_apply(Path::new(&path), Path::new(&lock), m.as_ref()).map_err(py_err)?;
-    Ok(prev.map(|p| p.to_string_lossy().into_owned()))
+fn tune_apply(py: Python<'_>, path: String, lock: String, manifest: Option<String>) -> PyResult<Option<String>> {
+    py.allow_threads(move || {
+        let m = match manifest.as_deref().map(Path::new).filter(|p| p.is_file()) {
+            Some(p) => Some(core::Manifest::load(p).map_err(py_err)?),
+            None => None,
+        };
+        let prev = core::ops::tune_apply(Path::new(&path), Path::new(&lock), m.as_ref()).map_err(py_err)?;
+        Ok(prev.map(|p| p.to_string_lossy().into_owned()))
+    })
 }
 
 /// Run a tune candidate on a split of a tune session (`hlock tune eval`): its trials,
@@ -604,17 +639,20 @@ fn tune_eval(py: Python<'_>, session: String, candidate: String, split: String, 
 /// `HEAD`'s lock) and `lock`.
 #[pyfunction]
 #[pyo3(signature = (lock="harness.lock".to_string(), old=None, new=None, fetch=false))]
-fn lock_diff(lock: String, old: Option<String>, new: Option<String>, fetch: bool) -> PyResult<String> {
-    let lock = Path::new(&lock);
-    let (o, n) = core::lockdiff::sides(lock, old.as_deref(), new.as_deref()).map_err(py_err)?;
-    let project = core::fsutil::absolute(lock.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
-    let ctx = core::profiles::Ctx::from_process();
-    Ok(json_str(core::lockdiff::diff(&o, &n, &project, &core::lockdiff::DiffOptions { fetch }, &ctx)))
+fn lock_diff(py: Python<'_>, lock: String, old: Option<String>, new: Option<String>, fetch: bool) -> PyResult<String> {
+    interruptible(py, move || {
+        let lock = Path::new(&lock);
+        let (o, n) = core::lockdiff::sides(lock, old.as_deref(), new.as_deref()).map_err(py_err)?;
+        let project = core::fsutil::absolute(lock.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")));
+        let ctx = core::profiles::Ctx::from_process();
+        Ok(json_str(core::lockdiff::diff(&o, &n, &project, &core::lockdiff::DiffOptions { fetch }, &ctx)))
+    })
 }
 
 #[pyfunction]
-fn load(path: &str) -> PyResult<PyLockedAgent> {
-    core::Lockfile::load(Path::new(path))
+fn load(py: Python<'_>, path: &str) -> PyResult<PyLockedAgent> {
+    let p = PathBuf::from(path);
+    py.allow_threads(move || core::Lockfile::load(&p))
         .map(|lock| PyLockedAgent { lock })
         .map_err(py_err)
 }
@@ -940,24 +978,26 @@ fn check_pin(py: Python<'_>, path: String, prefix: Option<String>, manifest: Opt
 /// shape, kebab-case fields, null when no trace showed anything).
 #[pyfunction]
 #[pyo3(signature = (paths))]
-fn behavior(paths: Vec<String>) -> PyResult<String> {
-    let mut behaviors = Vec::with_capacity(paths.len());
-    for p in &paths {
-        let path = Path::new(p);
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| core::error::io_at(path, e))
-            .map_err(py_err)?;
-        let b = core::behavior::from_trace_text(&text)
-            .map_err(|e| HarnessLockError::new_err(format!("{p}: {e}")))?;
-        behaviors.push(b);
-    }
-    if behaviors.is_empty() {
-        return Err(HarnessLockError::new_err("no traces given"));
-    }
-    Ok(json_str(serde_json::json!({
-        "trials": behaviors,
-        "aggregate": core::behavior::aggregate(behaviors.iter()),
-    })))
+fn behavior(py: Python<'_>, paths: Vec<String>) -> PyResult<String> {
+    py.allow_threads(move || {
+        let mut behaviors = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let path = Path::new(p);
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| core::error::io_at(path, e))
+                .map_err(py_err)?;
+            let b = core::behavior::from_trace_text(&text)
+                .map_err(|e| HarnessLockError::new_err(format!("{p}: {e}")))?;
+            behaviors.push(b);
+        }
+        if behaviors.is_empty() {
+            return Err(HarnessLockError::new_err("no traces given"));
+        }
+        Ok(json_str(serde_json::json!({
+            "trials": behaviors,
+            "aggregate": core::behavior::aggregate(behaviors.iter()),
+        })))
+    })
 }
 
 /// Pull the lock at `source` (`github:…`, `gitlab:…`, `git:…`, or a repository URL) into
@@ -993,29 +1033,39 @@ fn backend_describe(py: Python<'_>, manifest: Option<PyObject>, backend: Option<
         None if core::find_manifest(&cwd).is_none() => core::Manifest::from_str("").map_err(py_err)?,
         manifest => resolve_manifest(py, manifest, None)?,
     };
-    let b = core::Backend::resolve(&m, backend.as_deref()).map_err(py_err)?;
-    let wd = workdir.map(PathBuf::from).unwrap_or_else(|| m.root().join(".hlock"));
-    let mut out = serde_json::json!({
-        "name": b.name,
-        "renamed_from": b.renamed_from,
-        "source": b.source(),
-        "options": b.options,
-    });
-    if let Some(w) = core::worker::Worker::for_backend(&b, wd.join("backend")) {
-        match py.allow_threads(|| w.describe().cloned()) {
-            Ok(d) => out["describe"] = serde_json::to_value(d).map_err(|e| py_err(e.into()))?,
-            Err(e) => out["error"] = serde_json::json!(match e {
-                core::Error::Worker(m) => m,
-                e => e.to_string(),
-            }),
+    py.allow_threads(move || {
+        let b = core::Backend::resolve(&m, backend.as_deref()).map_err(py_err)?;
+        let wd = workdir.map(PathBuf::from).unwrap_or_else(|| m.root().join(".hlock"));
+        let ctx = core::profiles::Ctx::from_process();
+        let trusted = match b.trust_executable() {
+            Some(exe) => core::trust::require_approved(&exe, &ctx).is_ok(),
+            None => true,
+        };
+        let mut out = serde_json::json!({
+            "name": b.name,
+            "renamed_from": b.renamed_from,
+            "source": b.source(),
+            "options": b.options,
+            "trusted": trusted,
+        });
+        if trusted {
+            if let Some(w) = core::worker::Worker::for_backend(&b, wd.join("backend")) {
+                match w.describe().cloned() {
+                    Ok(d) => out["describe"] = serde_json::to_value(d).map_err(|e| py_err(e.into()))?,
+                    Err(e) => out["error"] = serde_json::json!(match e {
+                        core::Error::Worker(m) => m,
+                        e => e.to_string(),
+                    }),
+                }
+            }
         }
-    }
-    to_json(&out)
+        to_json(&out)
+    })
 }
 
 /// The optimizer `optimizer` names (else the manifest's `[tune] optimizer`, else `hlock`)
 /// and how it was found, as JSON (`hlock optimizer status`): `name`, `source`, `options`,
-/// and the `object` or `command` that runs it.
+/// `trusted`, and the `object` or `command` that runs it.
 #[pyfunction]
 #[pyo3(signature = (manifest=None, optimizer=None))]
 fn optimizer_describe(py: Python<'_>, manifest: Option<PyObject>, optimizer: Option<String>) -> PyResult<String> {
@@ -1024,11 +1074,25 @@ fn optimizer_describe(py: Python<'_>, manifest: Option<PyObject>, optimizer: Opt
         None if core::find_manifest(&cwd).is_none() => core::Manifest::from_str("").map_err(py_err)?,
         manifest => resolve_manifest(py, manifest, None)?,
     };
-    let name = optimizer.or_else(|| m.tune.get("optimizer").and_then(|v| v.as_str()).map(str::to_string)).unwrap_or_else(|| "hlock".into());
-    let o = core::optimize::Optimizer::resolve(&m, &name).map_err(py_err)?;
-    let mut out = o.to_value();
-    out["source"] = serde_json::json!(o.source());
-    to_json(&out)
+    py.allow_threads(move || {
+        let name = optimizer.or_else(|| m.tune.get("optimizer").and_then(|v| v.as_str()).map(str::to_string)).unwrap_or_else(|| "hlock".into());
+        let o = core::optimize::Optimizer::resolve(&m, &name).map_err(py_err)?;
+        let ctx = core::profiles::Ctx::from_process();
+        let exe = o.trust_executable().or_else(|| {
+            (o.name == "harness2")
+                .then(|| o.options.get("python").and_then(|v| v.as_str()))
+                .flatten()
+                .and_then(|py| core::trust::backend_executable("optimizer", &o.name, Some(&[py.to_string()]), None))
+        });
+        let trusted = match exe {
+            Some(exe) => core::trust::require_approved(&exe, &ctx).is_ok(),
+            None => true,
+        };
+        let mut out = o.to_value();
+        out["source"] = serde_json::json!(o.source());
+        out["trusted"] = serde_json::json!(trusted);
+        to_json(&out)
+    })
 }
 
 #[pyfunction]
@@ -1045,14 +1109,15 @@ fn pull_find(name: &str) -> Option<String> {
 
 /// Every stored pull as a JSON list (`name`, `path`, `harness`, `version`, `pulled`, `error`).
 #[pyfunction]
-fn pull_list() -> PyResult<String> {
-    Ok(json_str(serde_json::to_value(core::pull::list()).map_err(|e| py_err(e.into()))?))
+fn pull_list(py: Python<'_>) -> PyResult<String> {
+    py.allow_threads(|| Ok(json_str(serde_json::to_value(core::pull::list()).map_err(|e| py_err(e.into()))?)))
 }
 
 /// Delete the stored pull `name` and its launch environments; returns the removed directory.
 #[pyfunction]
-fn pull_remove(name: &str) -> PyResult<String> {
-    Ok(core::pull::remove(name).map_err(py_err)?.to_string_lossy().into_owned())
+fn pull_remove(py: Python<'_>, name: &str) -> PyResult<String> {
+    let name = name.to_string();
+    py.allow_threads(move || Ok(core::pull::remove(&name).map_err(py_err)?.to_string_lossy().into_owned()))
 }
 
 /// Where `launch` keeps isolated config roots for the stored pull `name`.
@@ -1075,8 +1140,9 @@ fn registry_url(registry: Option<String>) -> PyResult<String> {
 
 /// Where the registry's token comes from (`environment`, `keychain`, `credentials file`), or None.
 #[pyfunction]
-fn registry_token_source(url: &str) -> Option<String> {
-    core::registry::token_for(url).map(|(_, s)| s.to_string())
+fn registry_token_source(py: Python<'_>, url: &str) -> Option<String> {
+    let url = url.to_string();
+    py.allow_threads(move || core::registry::token_for(&url).map(|(_, s)| s.to_string()))
 }
 
 /// `hlock login URL --token T`: check the token with the registry, then keep it and the URL.
@@ -1115,8 +1181,9 @@ fn registry_device_poll(py: Python<'_>, url: String, device_code: String) -> PyR
 
 /// Forget the registry's token. True if one was removed.
 #[pyfunction]
-fn registry_logout(url: &str) -> PyResult<bool> {
-    core::registry::forget(url).map_err(py_err)
+fn registry_logout(py: Python<'_>, url: &str) -> PyResult<bool> {
+    let url = url.to_string();
+    py.allow_threads(move || core::registry::forget(&url).map_err(py_err))
 }
 
 /// The registry's `whoami` for the saved token, as JSON.
@@ -1465,32 +1532,133 @@ fn deps_record_configs(py: Python<'_>, files: Vec<String>, lock: String, manifes
     })
 }
 
-/// What a lock would run on this machine, each with its trust status, as JSON.
+/// All executables for a lock and (when present) the project's `harness.toml`.
+fn assess_executables(
+    lock: &str,
+    reg: &core::Registry,
+    ctx: &core::profiles::Ctx,
+    manifest: Option<&core::Manifest>,
+    store: &core::trust::TrustStore,
+) -> PyResult<Vec<core::trust::Executable>> {
+    let meta_path = ctx.cwd.join(core::meta::META_MANIFEST_PATH);
+    let meta_exes = if meta_path.is_file() {
+        core::trust::meta_executables(&meta_path)
+    } else {
+        Vec::new()
+    };
+    let mut es = if Path::new(lock).is_file() {
+        let l = core::Lockfile::load(Path::new(lock)).map_err(py_err)?;
+        let dir = lock_dir(lock);
+        let policy = core::policy::Policy::for_lock(Path::new(lock), ctx).map_err(py_err)?;
+        core::trust::assess(&l, &dir, reg.harness(&l.harness.name), ctx, &policy, store)
+    } else if manifest.is_none() && meta_exes.is_empty() {
+        let _ = core::Lockfile::load(Path::new(lock)).map_err(py_err)?;
+        Vec::new()
+    } else {
+        Vec::new()
+    };
+    if !meta_exes.is_empty() {
+        for mut e in core::trust::with_status(meta_exes, store, &|_| false) {
+            e.name = core::scan::visible(&e.name);
+            e.detail = core::scan::visible(&e.detail);
+            if !es.iter().any(|x| x.digest == e.digest) {
+                es.push(e);
+            }
+        }
+    }
+    if let Some(m) = manifest {
+        let mut extra = core::trust::manifest_executables(m);
+        if let Some(def) = m.optimizers.get("harness2") {
+            if let Some(opts) = def.get("options") {
+                let o = core::optimize::Optimizer {
+                    name: "harness2".into(),
+                    runner: core::optimize::OptimizerRunner::Python { object: None },
+                    options: opts.clone(),
+                };
+                let h2_exe = o.trust_executable().or_else(|| {
+                    opts.get("python")
+                        .and_then(|v| v.as_str())
+                        .and_then(|py| core::trust::backend_executable("optimizer", "harness2", Some(&[py.to_string()]), None))
+                });
+                if let Some(exe) = h2_exe {
+                    if !extra.iter().any(|x| x.digest == exe.digest) {
+                        extra.push(exe);
+                    }
+                }
+            }
+        }
+        for mut e in core::trust::with_status(extra, store, &|_| false) {
+            e.name = core::scan::visible(&e.name);
+            e.detail = core::scan::visible(&e.detail);
+            if !es.iter().any(|x| x.digest == e.digest) {
+                es.push(e);
+            }
+        }
+    }
+    Ok(es)
+}
+
+/// Check that a backend or optimizer executable is approved in `~/.hlock/trust.toml`.
+/// Raises `AuditError` when untrusted or denied.
+#[pyfunction]
+#[pyo3(signature = (kind, name, command=None, python=None, options=None))]
+fn trust_require_executable(
+    py: Python<'_>,
+    kind: String,
+    name: String,
+    command: Option<Vec<String>>,
+    python: Option<String>,
+    options: Option<String>,
+) -> PyResult<()> {
+    let opts: serde_json::Value = match options {
+        Some(s) => serde_json::from_str(&s).map_err(|e| json_arg_err("options", e))?,
+        None => serde_json::json!({}),
+    };
+    py.allow_threads(move || {
+        let ctx = core::profiles::Ctx::from_process();
+        let exe = if kind == "optimizer" && command.is_none() && python.is_none() {
+            let o = core::optimize::Optimizer {
+                name: name.clone(),
+                runner: core::optimize::OptimizerRunner::Python { object: None },
+                options: opts.clone(),
+            };
+            o.trust_executable().or_else(|| {
+                opts.get("python")
+                    .and_then(|v| v.as_str())
+                    .and_then(|py| core::trust::backend_executable("optimizer", &name, Some(&[py.to_string()]), None))
+            })
+        } else {
+            core::trust::backend_executable(&kind, &name, command.as_deref(), python.as_deref())
+        };
+        if let Some(exe) = exe {
+            core::trust::require_approved(&exe, &ctx).map_err(py_err)?;
+        }
+        Ok(())
+    })
+}
+
+/// What a lock (and the project's `harness.toml`, if present) would run on this machine,
+/// each with its trust status, as JSON.
 #[pyfunction]
 #[pyo3(signature = (lock="harness.lock".to_string(), manifest=None))]
 fn trust_list(py: Python<'_>, lock: String, manifest: Option<String>) -> PyResult<String> {
     interruptible(py, move || {
-        let (reg, ctx, _) = registry(manifest.as_deref(), Some(&lock_dir(&lock)))?;
-        let l = core::Lockfile::load(Path::new(&lock)).map_err(py_err)?;
-        let dir = lock_dir(&lock);
+        let (reg, ctx, m) = registry(manifest.as_deref(), Some(&lock_dir(&lock)))?;
         let store = core::trust::TrustStore::load(&ctx).map_err(py_err)?;
-        let policy = core::policy::Policy::for_lock(Path::new(&lock), &ctx).map_err(py_err)?;
-        let es = core::trust::assess(&l, &dir, reg.harness(&l.harness.name), &ctx, &policy, &store);
+        let es = assess_executables(&lock, &reg, &ctx, m.as_ref(), &store)?;
         Ok(json_str(serde_json::json!({"executables": es, "store": core::trust::store_path(&ctx)})))
     })
 }
 
-/// Approve (or, with `deny`, deny) a lock's executables on this machine: those whose
-/// digest or name is in `only`, else every one not yet trusted. Returns how many changed.
+/// Approve (or, with `deny`, deny) a lock's and manifest's executables on this machine:
+/// those whose digest or name is in `only`, else every one not yet trusted. Returns how many changed.
 #[pyfunction]
 #[pyo3(signature = (lock="harness.lock".to_string(), only=None, deny=false, manifest=None))]
 fn trust_approve(py: Python<'_>, lock: String, only: Option<Vec<String>>, deny: bool, manifest: Option<String>) -> PyResult<usize> {
     interruptible(py, move || {
-        let (reg, ctx, _) = registry(manifest.as_deref(), Some(&lock_dir(&lock)))?;
-        let l = core::Lockfile::load(Path::new(&lock)).map_err(py_err)?;
+        let (reg, ctx, m) = registry(manifest.as_deref(), Some(&lock_dir(&lock)))?;
         let mut store = core::trust::TrustStore::load(&ctx).map_err(py_err)?;
-        let policy = core::policy::Policy::for_lock(Path::new(&lock), &ctx).map_err(py_err)?;
-        let es = core::trust::assess(&l, &lock_dir(&lock), reg.harness(&l.harness.name), &ctx, &policy, &store);
+        let es = assess_executables(&lock, &reg, &ctx, m.as_ref(), &store)?;
         // a name, a full digest, or at least 8 characters of one (`--only ""` names nothing)
         let named = |n: &str, e: &core::trust::Executable| !n.is_empty() && (n == e.digest || n == e.name || (n.len() >= 8 && e.digest.ends_with(n)) || (n.len() >= 8 && e.digest.trim_start_matches("sha256:").starts_with(n)));
         let pick: Vec<&core::trust::Executable> = es
@@ -1597,14 +1765,16 @@ fn policy_check(py: Python<'_>, lock: String, manifest: Option<String>) -> PyRes
 /// A lock as an SBOM: `format` is `cyclonedx` (CycloneDX 1.6 JSON) or `spdx` (SPDX 2.3 JSON).
 #[pyfunction]
 #[pyo3(signature = (lock="harness.lock".to_string(), format="cyclonedx".to_string()))]
-fn export_sbom(lock: String, format: String) -> PyResult<String> {
-    let l = core::Lockfile::load(Path::new(&lock)).map_err(py_err)?;
-    let doc = match format.as_str() {
-        "cyclonedx" => core::sbom::cyclonedx(&l),
-        "spdx" => core::sbom::spdx(&l),
-        other => return Err(HarnessLockError::new_err(format!("{other:?} isn't an SBOM format: cyclonedx or spdx"))),
-    };
-    serde_json::to_string_pretty(&doc).map(|t| t + "\n").map_err(|e| py_err(e.into()))
+fn export_sbom(py: Python<'_>, lock: String, format: String) -> PyResult<String> {
+    py.allow_threads(move || {
+        let l = core::Lockfile::load(Path::new(&lock)).map_err(py_err)?;
+        let doc = match format.as_str() {
+            "cyclonedx" => core::sbom::cyclonedx(&l),
+            "spdx" => core::sbom::spdx(&l),
+            other => return Err(HarnessLockError::new_err(format!("{other:?} isn't an SBOM format: cyclonedx or spdx"))),
+        };
+        serde_json::to_string_pretty(&doc).map(|t| t + "\n").map_err(|e| py_err(e.into()))
+    })
 }
 
 /// Declared dependencies with a newer upstream, as JSON (`current`, `wanted`, `latest`).
@@ -1690,12 +1860,12 @@ fn sync_run_step(py: Python<'_>, step: &str) -> PyResult<String> {
 /// Mark a prefix-mode plan's isolated environment as not for version control
 /// (a `.gitignore` of `*`). Does nothing for other plans.
 #[pyfunction]
-fn sync_ignore_env(plan: &str) -> PyResult<()> {
+fn sync_ignore_env(py: Python<'_>, plan: &str) -> PyResult<()> {
     let plan: core::sync::Plan = serde_json::from_str(plan).map_err(|e| json_arg_err("plan", e))?;
-    match &plan.env {
+    py.allow_threads(move || match &plan.env {
         Some(dir) => core::sync::ignore_env(dir).map_err(py_err),
         None => Ok(()),
-    }
+    })
 }
 
 /// The secrets a lock's placeholders need, and where each would come from (no values):
@@ -1744,13 +1914,15 @@ fn sync_skill(plan: &str, lock_name: String) -> PyResult<String> {
 /// The Dockerfile and entrypoint for a docker-mode plan, as JSON.
 #[pyfunction]
 #[pyo3(signature = (plan, path="harness.lock".to_string(), manifest=None, base=None))]
-fn sync_dockerfile(plan: &str, path: String, manifest: Option<String>, base: Option<String>) -> PyResult<String> {
+fn sync_dockerfile(py: Python<'_>, plan: &str, path: String, manifest: Option<String>, base: Option<String>) -> PyResult<String> {
     let plan: core::sync::Plan = serde_json::from_str(plan).map_err(|e| json_arg_err("plan", e))?;
-    let (reg, _, _) = registry(manifest.as_deref(), Some(&lock_dir(&path)))?;
-    let lock = core::Lockfile::load(Path::new(&path)).map_err(py_err)?;
-    let profile = reg.require_harness(&plan.harness).map_err(py_err)?;
-    let (dockerfile, entrypoint) = core::sync::dockerfile_on(&plan, &lock, profile, base.as_deref());
-    Ok(json_str(serde_json::json!({"dockerfile": dockerfile, "entrypoint": entrypoint})))
+    py.allow_threads(move || {
+        let (reg, _, _) = registry(manifest.as_deref(), Some(&lock_dir(&path)))?;
+        let lock = core::Lockfile::load(Path::new(&path)).map_err(py_err)?;
+        let profile = reg.require_harness(&plan.harness).map_err(py_err)?;
+        let (dockerfile, entrypoint) = core::sync::dockerfile_on(&plan, &lock, profile, base.as_deref());
+        Ok(json_str(serde_json::json!({"dockerfile": dockerfile, "entrypoint": entrypoint})))
+    })
 }
 
 /// Prepare `hlock launch`: verify, materialize the isolated root, and return
@@ -1806,53 +1978,55 @@ fn launch_prepare(
 /// that can't run (it's reported in `error`).
 #[pyfunction]
 #[pyo3(signature = (path="harness.lock".to_string(), manifest=None, no_sandbox=false))]
-fn sandbox_info(path: String, manifest: Option<String>, no_sandbox: bool) -> PyResult<String> {
-    let (_, ctx, m) = registry(manifest.as_deref(), Some(&lock_dir(&path)))?;
-    let lock = core::Lockfile::load(Path::new(&path)).map_err(py_err)?;
-    let spec = core::sandbox::Spec::from_lock(&lock).map_err(py_err)?;
-    let declared = match &m {
-        Some(m) => m.sandbox_spec().map_err(py_err)?,
-        None => None,
-    };
-    let (off, note) = core::sandbox::disabled(no_sandbox, &ctx);
-    let ldir = lock_dir(&path);
-    let table = core::sandbox::project_table(&ldir);
-    let runners = core::sandbox::runners(&ctx, table.as_ref()).map_err(py_err)?;
-    let runner = spec.as_ref().and_then(|s| runners.get(&s.runner)).map(|r| {
-        let program = if r.builtin() { r.name.clone() } else { r.command[0].clone() };
-        serde_json::json!({"name": r.name, "origin": r.origin, "program": program, "installed": ctx.which(&program).is_some(), "command": r.command})
-    });
-    let trusted = core::trust::sandbox_executable(&lock, &ldir, &ctx).map(|e| {
-        let store = core::trust::TrustStore::load(&ctx).ok();
-        store.and_then(|s| s.status(&e.digest).map(str::to_string)).unwrap_or_else(|| "untrusted".into())
-    });
-    let error = spec.as_ref().filter(|_| !off).and_then(|s| core::sandbox::Sandbox::new(s, &ctx.cwd, table.as_ref(), &ctx).err()).map(|e| e.to_string());
-    let policy = core::policy::Policy::for_lock(Path::new(&path), &ctx).map_err(py_err)?;
-    let violations: Vec<String> = policy.check_sandbox(spec.is_some(), off).into_iter().map(|v| v.message).collect();
-    Ok(json_str(serde_json::json!({
-        "spec": spec,
-        "summary": spec.as_ref().map(|s| s.summary()),
-        "declared": declared,
-        "drift": m.is_some() && declared != spec,
-        "off": off,
-        "note": note,
-        "runner": runner,
-        "runners": runners.keys().collect::<Vec<_>>(),
-        "trusted": trusted,
-        "error": error,
-        "policy": violations,
-        "evidence": lock.evidence.sandbox,
-        "evidence_note": core::sandbox::evidence_note(&lock),
-        "weakened": core::sandbox::weakened(declared.as_ref(), spec.as_ref()),
-    })))
+fn sandbox_info(py: Python<'_>, path: String, manifest: Option<String>, no_sandbox: bool) -> PyResult<String> {
+    py.allow_threads(move || {
+        let (_, ctx, m) = registry(manifest.as_deref(), Some(&lock_dir(&path)))?;
+        let lock = core::Lockfile::load(Path::new(&path)).map_err(py_err)?;
+        let spec = core::sandbox::Spec::from_lock(&lock).map_err(py_err)?;
+        let declared = match &m {
+            Some(m) => m.sandbox_spec().map_err(py_err)?,
+            None => None,
+        };
+        let (off, note) = core::sandbox::disabled(no_sandbox, &ctx);
+        let ldir = lock_dir(&path);
+        let table = core::sandbox::project_table(&ldir);
+        let runners = core::sandbox::runners(&ctx, table.as_ref()).map_err(py_err)?;
+        let runner = spec.as_ref().and_then(|s| runners.get(&s.runner)).map(|r| {
+            let program = if r.builtin() { r.name.clone() } else { r.command[0].clone() };
+            serde_json::json!({"name": r.name, "origin": r.origin, "program": program, "installed": ctx.which(&program).is_some(), "command": r.command})
+        });
+        let trusted = core::trust::sandbox_executable(&lock, &ldir, &ctx).map(|e| {
+            let store = core::trust::TrustStore::load(&ctx).ok();
+            store.and_then(|s| s.status(&e.digest).map(str::to_string)).unwrap_or_else(|| "untrusted".into())
+        });
+        let error = spec.as_ref().filter(|_| !off).and_then(|s| core::sandbox::Sandbox::new(s, &ctx.cwd, table.as_ref(), &ctx).err()).map(|e| e.to_string());
+        let policy = core::policy::Policy::for_lock(Path::new(&path), &ctx).map_err(py_err)?;
+        let violations: Vec<String> = policy.check_sandbox(spec.is_some(), off).into_iter().map(|v| v.message).collect();
+        Ok(json_str(serde_json::json!({
+            "spec": spec,
+            "summary": spec.as_ref().map(|s| s.summary()),
+            "declared": declared,
+            "drift": m.is_some() && declared != spec,
+            "off": off,
+            "note": note,
+            "runner": runner,
+            "runners": runners.keys().collect::<Vec<_>>(),
+            "trusted": trusted,
+            "error": error,
+            "policy": violations,
+            "evidence": lock.evidence.sandbox,
+            "evidence_note": core::sandbox::evidence_note(&lock),
+            "weakened": core::sandbox::weakened(declared.as_ref(), spec.as_ref()),
+        })))
+    })
 }
 
 /// A digest of each control file in `project` (harness.toml, the locks, the policy,
 /// `.envrc`, git hooks), or null where there's none: compared before and after a
 /// sandboxed session, to report what it created or changed. Returns JSON.
 #[pyfunction]
-fn sandbox_control_snapshot(project: String) -> String {
-    json_str(serde_json::json!(core::sandbox::control_snapshot(Path::new(&project))))
+fn sandbox_control_snapshot(py: Python<'_>, project: String) -> String {
+    py.allow_threads(move || json_str(serde_json::json!(core::sandbox::control_snapshot(Path::new(&project)))))
 }
 
 /// Begin an OpenShell session (`sandbox.session` from a prepared launch): create the
@@ -1935,12 +2109,15 @@ fn localize(
     interruptible(py, move || {
         let (reg, ctx, found) = registry(manifest.as_deref(), Some(&lock_dir(&path)))?;
         let manifest = match evals.or(tasks) {
-            Some(t) => Some(
-                core::Manifest::from_str(&format!(
-                    "[evals]\npacks = [{t:?}]\nseeds = 2\n[objective]\nprimary = \"success-rate\"\nselect = \"max-quality\"\n"
-                ))
-                .map_err(py_err)?,
-            ),
+            Some(t) => {
+                let pack = serde_json::to_string(&t).map_err(|e| py_err(e.into()))?;
+                Some(
+                    core::Manifest::from_str(&format!(
+                        "[evals]\npacks = [{pack}]\nseeds = 2\n[objective]\nprimary = \"success-rate\"\nselect = \"max-quality\"\n"
+                    ))
+                    .map_err(py_err)?,
+                )
+            }
             None => found,
         };
         let opts = core::localize::LocalizeOptions {
@@ -2043,23 +2220,27 @@ fn check_eval_pack(py: Python<'_>, path: String, run: bool, manifest: Option<Str
 /// its fixtures (see `EvalPack::prepare_workspace`). Returns JSON with the task's
 /// `prompt` text and `timeout-seconds`, for `hlock evals run`.
 #[pyfunction]
-fn prepare_eval_workspace(path: String, task: String, dest: String) -> PyResult<String> {
-    let pack = core::tasks::EvalPack::load(&path, None).map_err(py_err)?;
-    let t = pack.prepare_workspace(&task, Path::new(&dest)).map_err(py_err)?;
-    Ok(json_str(serde_json::json!({
-        "task": t.id,
-        "prompt": t.prompt_text,
-        "timeout-seconds": t.timeout_seconds,
-        "workspace": dest,
-    })))
+fn prepare_eval_workspace(py: Python<'_>, path: String, task: String, dest: String) -> PyResult<String> {
+    py.allow_threads(move || {
+        let pack = core::tasks::EvalPack::load(&path, None).map_err(py_err)?;
+        let t = pack.prepare_workspace(&task, Path::new(&dest)).map_err(py_err)?;
+        Ok(json_str(serde_json::json!({
+            "task": t.id,
+            "prompt": t.prompt_text,
+            "timeout-seconds": t.timeout_seconds,
+            "workspace": dest,
+        })))
+    })
 }
 
 /// The content digest of the eval packs the manifest at `manifest` names (see
 /// `tasks::packs_digest`), as the lock's `[evidence] eval-pack-digest` records it.
 #[pyfunction]
-fn eval_packs_digest(manifest: String) -> PyResult<String> {
-    let m = core::Manifest::load(Path::new(&manifest)).map_err(py_err)?;
-    Ok(core::tasks::packs_digest(&m))
+fn eval_packs_digest(py: Python<'_>, manifest: String) -> PyResult<String> {
+    py.allow_threads(move || {
+        let m = core::Manifest::load(Path::new(&manifest)).map_err(py_err)?;
+        Ok(core::tasks::packs_digest(&m))
+    })
 }
 
 /// Grade a directory as the output of task `task` in the eval pack at `path` (see
@@ -2205,11 +2386,13 @@ fn decide_hook(py: Python<'_>, use_: String, format: String, input: String, lock
 /// What changed in the lock's deciders that the lock alone can tell (see
 /// `decide::drift`): hlock's questions, and policy files.
 #[pyfunction]
-fn decider_drift(lock: String) -> PyResult<Vec<String>> {
-    let lock_path = Path::new(&lock);
-    let l = core::Lockfile::load(lock_path).map_err(py_err)?;
-    let root = lock_path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    Ok(core::decide::drift(&l, &root))
+fn decider_drift(py: Python<'_>, lock: String) -> PyResult<Vec<String>> {
+    py.allow_threads(move || {
+        let lock_path = Path::new(&lock);
+        let l = core::Lockfile::load(lock_path).map_err(py_err)?;
+        let root = lock_path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        Ok(core::decide::drift(&l, &root))
+    })
 }
 
 // --------------------------------------------------------------------------- //
@@ -2257,15 +2440,17 @@ fn meta_input(
 /// every job (built-in and custom). A missing file gives the defaults.
 #[pyfunction]
 #[pyo3(signature = (meta_manifest=None))]
-fn meta_config(meta_manifest: Option<String>) -> PyResult<String> {
-    let m = self::meta_manifest(meta_manifest.as_deref())?;
-    Ok(json_str(serde_json::json!({
-        "exists": m.is_some(),
-        "target": m.as_ref().and_then(|m| m.target_harness()),
-        "model": m.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
-        "mode": if m.as_ref().is_some_and(|m| m.headless()) { "headless" } else { "interactive" },
-        "jobs": core::meta::jobs(m.as_ref()),
-    })))
+fn meta_config(py: Python<'_>, meta_manifest: Option<String>) -> PyResult<String> {
+    py.allow_threads(move || {
+        let m = self::meta_manifest(meta_manifest.as_deref())?;
+        Ok(json_str(serde_json::json!({
+            "exists": m.is_some(),
+            "target": m.as_ref().and_then(|m| m.target_harness()),
+            "model": m.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
+            "mode": if m.as_ref().is_some_and(|m| m.headless()) { "headless" } else { "interactive" },
+            "jobs": core::meta::jobs(m.as_ref()),
+        })))
+    })
 }
 
 /// Choose the meta harness and its model for `hlock meta init`: from the options,
@@ -2530,6 +2715,7 @@ fn _hlock(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(deps_record_configs, m)?)?;
     m.add_function(wrap_pyfunction!(trust_list, m)?)?;
     m.add_function(wrap_pyfunction!(trust_approve, m)?)?;
+    m.add_function(wrap_pyfunction!(trust_require_executable, m)?)?;
     m.add_function(wrap_pyfunction!(audit, m)?)?;
     m.add_function(wrap_pyfunction!(lint, m)?)?;
     m.add_function(wrap_pyfunction!(lint_text, m)?)?;
@@ -2585,6 +2771,7 @@ fn _hlock(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WorkerError", py.get_type::<WorkerError>())?;
     m.add("PullError", py.get_type::<PullError>())?;
     m.add("RegistryError", py.get_type::<RegistryError>())?;
+    m.add("UnionError", py.get_type::<UnionError>())?;
     m.add("DependencyError", py.get_type::<DependencyError>())?;
     m.add("AuditError", py.get_type::<AuditError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

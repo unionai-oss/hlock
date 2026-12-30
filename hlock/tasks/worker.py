@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -396,8 +397,83 @@ def _reference_trial(stack: dict, provider: str, model: str, prompt: str, seed: 
     }
 
 
+_SENSITIVE_KEY = re.compile(
+    r"(?:api[_-]?key|apikey|secret|token|password|passwd|credential|authorization|auth[_-]?header|"
+    r"private[_-]?key|access[_-]?key|cookie|session[_-]?key|bearer)",
+    re.IGNORECASE,
+)
+_SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-+/=]{8,}"),
+    re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{16,}"),
+    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bya29\.[0-9A-Za-z_\-]+"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
+    re.compile(r"(?i)((?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['\"]?)([^\s'\",;}{]{6,})"),
+)
+
+
+def _env_secret_values() -> list[str]:
+    vals: list[str] = []
+    for k, v in os.environ.items():
+        if len(v) >= 8 and _SENSITIVE_KEY.search(k):
+            vals.append(v)
+    vals.sort(key=len, reverse=True)
+    return vals
+
+
+def _redact_string(text: str, env_secrets: list[str]) -> str:
+    try:
+        from hlock import redact_text
+    except (ImportError, AttributeError):
+        redact_text = None
+    if redact_text is not None:
+        text = redact_text(text)
+    for pat in _SECRET_PATTERNS:
+        if pat.groups == 2:
+            text = pat.sub(r"\1[redacted]", text)
+        else:
+            text = pat.sub("[redacted]", text)
+    for secret in env_secrets:
+        if secret in text:
+            text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _redact_value(value, env_secrets: list[str]):
+    if isinstance(value, str):
+        return _redact_string(value, env_secrets)
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if isinstance(k, str) and _SENSITIVE_KEY.search(k):
+                out[k] = "[redacted]"
+            else:
+                out[k] = _redact_value(v, env_secrets)
+        return out
+    if isinstance(value, list):
+        return [_redact_value(item, env_secrets) for item in value]
+    return value
+
+
+def _data_source(req: dict, default: str) -> str:
+    data = req.get("data") or (req.get("plan") or {}).get("data")
+    if isinstance(data, dict):
+        src = data.get("source")
+        if isinstance(src, str) and src:
+            return src
+    elif isinstance(data, str) and data:
+        return data
+    return default
+
+
 def _data_paths(req: dict) -> list:
-    source = req.get("data", {}).get("source", "user")
+    source = _data_source(req, "user")
     if source.startswith("user:"):
         return [p for p in source.split(":", 1)[1].split(",") if p]
     if source.startswith("synthetic"):
@@ -413,7 +489,7 @@ def data_load(req: dict) -> dict:
     scoring, fine-tuning) consume a content-hashed dataset, and (on Flyte) returns
     object-store URIs from the sourced paths for offload.
     """
-    source = req.get("data", {}).get("source", "user")
+    source = _data_source(req, "user")
     ws = Path(req.get("workdir", "."))
     paths = _data_paths(req)
     reader = None
@@ -443,9 +519,11 @@ def data_load(req: dict) -> dict:
             sys.stderr.write(f"[worker] could not read {p}: {exc}\n")
             continue
 
-    # normalize + redact (drop obvious sensitive columns) + split
+    # normalize + redact sensitive keys/tokens/env secret values + split
     import random
 
+    env_secrets = _env_secret_values()
+    records = [_redact_value(r, env_secrets) for r in records]
     rng = random.Random(int(req.get("seed", 0)))
     rng.shuffle(records)
     n = len(records)
@@ -499,8 +577,11 @@ def _read_jsonl(p: Path) -> list:
 
 def data_synthetic(req: dict) -> dict:
     """Synthesize task variants: seeded rule-based (failure/tool-error/prompt-\n    injection/edge) plus LLM-authored variants from a real served model when set."""
-    source = req.get("data", {}).get("source", "synthetic:1")
-    n = int(source.split(":", 1)[1]) if ":" in source else 1
+    source = _data_source(req, "synthetic:1")
+    try:
+        n = max(1, int(source.split(":", 1)[1])) if ":" in source else 1
+    except ValueError:
+        n = 1
     task = req.get("task") or {}
     base_id = task.get("id", "task")
     base_prompt = task.get("prompt_text") or "solve the task"
@@ -545,12 +626,43 @@ def data_synthetic(req: dict) -> dict:
     }
 
 
+def _safe_workspace_file(ws: Path, rel: str) -> Path | None:
+    """Return ``ws / rel`` only when ``rel`` is a safe relative path resolving strictly
+    inside ``ws`` without symlinks escaping ``ws``."""
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+        return None
+    p = Path(rel)
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    cur = ws
+    for part in p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    target = ws / p
+    try:
+        ws_r = ws.resolve(strict=False)
+        target_r = target.resolve(strict=False)
+    except OSError:
+        return None
+    if target_r == ws_r or not target_r.is_relative_to(ws_r):
+        return None
+    return target
+
+
 def grade(req: dict) -> dict:
     """Grade a task workspace: artifact checks by default; model rubric when set."""
     task = req.get("task") or {}
     expected = task.get("expected") or []
     ws = Path(req.get("workdir", "."))
-    missing = [a for a in expected if not (ws / a).exists()]
+    missing = []
+    safe_files: list[Path] = []
+    for a in expected:
+        p = _safe_workspace_file(ws, a)
+        if p is None or not p.is_file() or p.is_symlink():
+            missing.append(a)
+        else:
+            safe_files.append(p)
     success = len(missing) == 0
     score = 1.0 if success else 0.0
     reason = ""
@@ -558,7 +670,7 @@ def grade(req: dict) -> dict:
         # cheap judge-based confidence/reason (best-effort)
         try:
             artifact_text = " ".join(
-                (ws / a).read_text()[:200] for a in expected if (ws / a).exists()
+                p.read_text(errors="replace")[:200] for p in safe_files if p.is_file() and not p.is_symlink()
             )
             got = _call_real_llm(
                 "qwen-7b", f"Score this output 0..1: {artifact_text}\nReply SUCCESS or FAIL."
@@ -760,7 +872,7 @@ def harness_optimize(req: dict) -> dict:
     """Run the optimizer the request names (``hlock.optimizers``), here."""
     from hlock.optimizers import run
 
-    return {"result": run(req)}
+    return {"result": run(req, check_trust=True)}
 
 
 HANDLERS = {
@@ -797,7 +909,7 @@ def main(argv=None) -> int:
         )
         return 1
     try:
-        backend = load(req.get("backend") or "local", req.get("backend_object"))
+        backend = load(req.get("backend") or "local", req.get("backend_object"), check_trust=True)
         result = backend.describe(req) if req.get("kind") == DESCRIBE else backend.run(req)
     except BackendError as exc:
         _write(args.response, {"ok": False, "version": CONTRACT_VERSION, "error": str(exc)})

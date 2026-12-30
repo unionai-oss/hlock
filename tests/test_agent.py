@@ -102,6 +102,7 @@ def setup_builtin(project, fake, monkeypatch, provider="openai"):
     assert r.exit_code == 0, r.output
     mm = project / "harness.meta.toml"
     mm.write_text(mm.read_text() + NOTES_JOB)
+    assert invoke("trust", "--yes").exit_code == 0
 
 
 def test_builtin_is_the_default(project, monkeypatch):
@@ -271,6 +272,7 @@ def test_builtin_local_model_needs_no_key(project, monkeypatch):
     r = invoke("meta", "init", "--local", "--model", "qwen3:8b", "--base-url", fake.url)
     assert r.exit_code == 0, r.output
     (project / "harness.meta.toml").write_text((project / "harness.meta.toml").read_text() + NOTES_JOB)
+    assert invoke("trust", "--yes").exit_code == 0
     lock = json.loads(Lockfile.load("harness.meta.lock").to_json())
     assert lock["llm"][0]["runtime"] == "ollama" and lock["llm"][0]["endpoint"] == fake.url
     r = invoke("meta", "run", "notes", "--headless")
