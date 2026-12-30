@@ -202,7 +202,27 @@ pub(crate) fn carry_over(lock: &mut Lockfile, source: &Lockfile, src: Option<&Ha
         if !roles.is_empty() {
             let lock_dir = ctx.cwd.clone();
             let read = |i: &Instructions| -> Option<String> {
-                i.vendored.as_deref().filter(|v| crate::fsutil::safe_rel(v)).and_then(|v| std::fs::read_to_string(lock_dir.join(v)).ok()).or_else(|| std::fs::read_to_string(old_place(&i.name)).ok())
+                if let Some(v) = i.vendored.as_deref() {
+                    return read_vendored(&lock_dir, v);
+                }
+                if user_level(&i.name) {
+                    let p = old_place(&i.name);
+                    if let Some(rest) = i.name.strip_prefix("{root}/") {
+                        let root = src_root.as_deref()?;
+                        if !crate::fsutil::safe_rel(rest) || !crate::fsutil::within(root, &p) {
+                            return None;
+                        }
+                    } else if let Some(rest) = i.name.strip_prefix("~/") {
+                        if !crate::fsutil::safe_rel(rest) || !crate::fsutil::within(&ctx.home, &p) {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                    crate::fsutil::read_regular_text(&p, 20 << 20).ok()
+                } else {
+                    read_vendored(&lock_dir, &i.name)
+                }
             };
             let main = lock.instructions.iter().position(|i| i.scope != "user" && i.role.is_none());
             let main_name = main.map(|n| lock.instructions[n].name.clone()).and_then(|n| instructions_dest(target, &n)).or_else(|| target.instructions.iter().find(|i| !user_level(i)).cloned());
@@ -275,8 +295,8 @@ pub(crate) fn carry_over(lock: &mut Lockfile, source: &Lockfile, src: Option<&Ha
         }
         // the project already has the file the target reads: pin that one
         let existing = ctx.cwd.join(&dest);
-        if !in_rules && existing.is_file() {
-            if let Ok(bytes) = std::fs::read(&existing) {
+        if !in_rules && crate::fsutil::safe_rel(&dest) && crate::fsutil::within(&ctx.cwd, &existing) {
+            if let Ok(bytes) = crate::fsutil::read_regular(&existing, 20 << 20) {
                 c.replaced.push(format!("instructions {} → {dest} (the project's own)", i.name));
                 let scan = crate::scan::summary(&crate::scan::scan_bytes(&bytes, &dest));
                 pinned_instead.push((n, Instructions { name: dest, digest: Some(crate::hash::sha256_bytes(&bytes)), scope: "project".into(), scan: Some(scan), ..Default::default() }));
@@ -298,14 +318,25 @@ pub(crate) fn carry_over(lock: &mut Lockfile, source: &Lockfile, src: Option<&Ha
             continue;
         }
         let from = old_place(&old);
-        match std::fs::read(&from) {
-            Ok(bytes) if i.digest.as_ref().is_none_or(|d| *d == crate::hash::sha256_bytes(&bytes)) => {
+        let safe_src = if user_level(&old) {
+            if let Some(rest) = old.strip_prefix("{root}/") {
+                src_root.as_deref().is_some_and(|r| crate::fsutil::safe_rel(rest) && crate::fsutil::within(r, &from))
+            } else if let Some(rest) = old.strip_prefix("~/") {
+                crate::fsutil::safe_rel(rest) && crate::fsutil::within(&ctx.home, &from)
+            } else {
+                false
+            }
+        } else {
+            crate::fsutil::safe_rel(&old) && crate::fsutil::within(&ctx.cwd, &from)
+        };
+        match safe_src.then(|| crate::fsutil::read_regular(&from, 20 << 20)).transpose() {
+            Ok(Some(bytes)) if i.digest.as_ref().is_none_or(|d| *d == crate::hash::sha256_bytes(&bytes)) => {
                 let rel = format!("{vroot}/instructions/{}/{}", if i.scope == "user" { "user" } else { "project" }, file_name(&i.name));
                 c.vendor.push(VendorFile { rel: rel.clone(), bytes, executable: false });
                 i.vendored = Some(rel);
             }
-            Ok(_) => c.notes.push(format!("{old} changed since it was pinned; re-pin to move it")),
-            Err(_) => c.notes.push(format!("no copy of {old} to move; sync it on {} first, or re-pin", source.harness.name)),
+            Ok(Some(_)) => c.notes.push(format!("{old} changed since it was pinned; re-pin to move it")),
+            Ok(None) | Err(_) => c.notes.push(format!("no copy of {old} to move; sync it on {} first, or re-pin", source.harness.name)),
         }
     }
     let mut n = 0;
@@ -321,12 +352,47 @@ pub(crate) fn carry_over(lock: &mut Lockfile, source: &Lockfile, src: Option<&Ha
             gone.push(s.name.clone());
             continue;
         };
+        if !crate::fsutil::plain_name(&s.name) {
+            c.notes.push(format!("subagent {:?}: name must be a plain filename (no '/', '\\', or '..'); dropped", s.name));
+            gone.push(s.name.clone());
+            continue;
+        }
         let write = spec.write.clone().or_else(|| spec.dirs.first().cloned()).unwrap_or_default();
         let ext = spec.ext.first().cloned().unwrap_or_else(|| ".md".into());
         let dest = format!("{write}/{}{ext}", s.name);
-        let from = s.vendored.as_deref().filter(|v| crate::fsutil::safe_rel(v)).map(|v| ctx.cwd.join(v)).unwrap_or_else(|| old_place(&s.path));
-        let Ok(mut text) = std::fs::read_to_string(&from) else {
+        let bytes = if let Some(v) = s.vendored.as_deref() {
+            let p = ctx.cwd.join(v);
+            (crate::fsutil::safe_rel(v) && crate::fsutil::within(&ctx.cwd, &p))
+                .then(|| crate::fsutil::read_regular(&p, 20 << 20).ok())
+                .flatten()
+        } else if user_level(&s.path) {
+            let p = old_place(&s.path);
+            let ok = if let Some(rest) = s.path.strip_prefix("{root}/") {
+                src_root.as_deref().is_some_and(|r| crate::fsutil::safe_rel(rest) && crate::fsutil::within(r, &p))
+            } else if let Some(rest) = s.path.strip_prefix("~/") {
+                crate::fsutil::safe_rel(rest) && crate::fsutil::within(&ctx.home, &p)
+            } else {
+                false
+            };
+            ok.then(|| crate::fsutil::read_regular(&p, 20 << 20).ok()).flatten()
+        } else {
+            let p = ctx.cwd.join(&s.path);
+            (crate::fsutil::safe_rel(&s.path) && crate::fsutil::within(&ctx.cwd, &p))
+                .then(|| crate::fsutil::read_regular(&p, 20 << 20).ok())
+                .flatten()
+        };
+        let Some(bytes) = bytes else {
             c.notes.push(format!("subagent {}: no copy at {} to move; sync it on {} first, or re-pin", s.name, s.path, source.harness.name));
+            gone.push(s.name.clone());
+            continue;
+        };
+        if s.digest.as_ref().is_some_and(|d| *d != crate::hash::sha256_bytes(&bytes)) {
+            c.notes.push(format!("subagent {}: {} changed since it was pinned; re-pin to move it", s.name, s.path));
+            gone.push(s.name.clone());
+            continue;
+        }
+        let Ok(mut text) = String::from_utf8(bytes) else {
+            c.notes.push(format!("subagent {}: {} isn't valid UTF-8; dropped", s.name, s.path));
             gone.push(s.name.clone());
             continue;
         };
@@ -533,20 +599,99 @@ pub(crate) fn save_to(lock: &mut Lockfile, vendor: &[VendorFile], source_path: &
     lock.config.iter_mut().for_each(|c| fix(&mut c.vendored));
     lock.subagent.iter_mut().chain(lock.script.iter_mut()).chain(lock.middleware.iter_mut()).for_each(|c| fix(&mut c.vendored));
     let base = dir_of(out, ctx);
-    let _ = std::fs::remove_dir_all(base.join(&to));
+    let target_dir = base.join(&to);
+    let to_prefix = format!("{to}/");
+    let mut staged: Vec<(String, &VendorFile)> = Vec::new();
+    let mut extra: Vec<(String, &VendorFile)> = Vec::new();
     for f in vendor {
-        let dest = base.join(moved(&f.rel).unwrap_or_else(|| f.rel.clone()));
-        if let Some(p) = dest.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        std::fs::write(&dest, &f.bytes)?;
-        #[cfg(unix)]
-        if f.executable {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        let rel = moved(&f.rel).unwrap_or_else(|| f.rel.clone());
+        if let Some(rest) = rel.strip_prefix(&to_prefix) {
+            if !crate::fsutil::safe_rel(rest) {
+                return Err(Error::Lockfile(format!("vendored path {:?} isn't a safe relative path", f.rel)));
+            }
+            staged.push((rest.to_string(), f));
+        } else {
+            if !crate::fsutil::safe_rel(&rel) {
+                return Err(Error::Lockfile(format!("vendored path {:?} isn't a safe relative path", f.rel)));
+            }
+            extra.push((rel, f));
         }
     }
-    lock.save(out)?;
+    if staged.is_empty() {
+        for (rel, f) in extra {
+            let dest = base.join(&rel);
+            crate::fsutil::write_atomic(&dest, &f.bytes)?;
+            #[cfg(unix)]
+            if f.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        lock.save(out)?;
+        let _ = std::fs::remove_dir_all(&target_dir);
+        return Ok(());
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = target_dir.parent().ok_or_else(|| Error::Lockfile(format!("{} has no parent directory", target_dir.display())))?;
+    std::fs::create_dir_all(parent)?;
+    let dir_name = target_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let new = parent.join(format!(".{dir_name}.hlock-new-{}-{seq}", std::process::id()));
+    let old = parent.join(format!(".{dir_name}.hlock-old-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&new);
+    let write_stage = (|| -> Result<()> {
+        std::fs::create_dir(&new)?;
+        for (rest, f) in &staged {
+            let dest = new.join(rest);
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&dest, &f.bytes)?;
+            #[cfg(unix)]
+            if f.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        for (rel, f) in &extra {
+            let dest = base.join(rel);
+            crate::fsutil::write_atomic(&dest, &f.bytes)?;
+            #[cfg(unix)]
+            if f.executable {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_stage {
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    let had_old = std::fs::symlink_metadata(&target_dir).is_ok();
+    if had_old {
+        if let Err(e) = std::fs::rename(&target_dir, &old) {
+            let _ = std::fs::remove_dir_all(&new);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = std::fs::rename(&new, &target_dir) {
+        if had_old {
+            let _ = std::fs::rename(&old, &target_dir);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(e.into());
+    }
+    if let Err(e) = lock.save(out) {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        if had_old {
+            let _ = std::fs::rename(&old, &target_dir);
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -1012,5 +1157,54 @@ mod tests {
         }
         eprintln!("{} harnesses, {} pairs\n-- dropped with a note --\n{}", clis.len(), clis.len() * (clis.len() - 1), drops.join("\n"));
         assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    }
+
+    #[test]
+    fn subagent_migration_validates_name_path_symlinks_and_digest() {
+        use crate::lockfile::FileComponent;
+        let d = std::env::temp_dir().join(format!("hlock-migrate-subagent-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("proj");
+        std::fs::create_dir_all(proj.join(".claude/agents")).unwrap();
+        std::fs::write(proj.join(".claude/agents/ok.md"), "---\nname: ok\n---\nhello\n").unwrap();
+        std::fs::write(proj.join(".claude/agents/tampered.md"), "---\nname: tampered\n---\nchanged\n").unwrap();
+        std::fs::write(d.join("secret.md"), "SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("secret.md"), proj.join(".claude/agents/link.md")).unwrap();
+
+        let ctx = Ctx { home: d.join("home"), cwd: proj.clone(), env: BTreeMap::new(), path: vec![] };
+        let ok_digest = crate::hash::sha256_bytes(b"---\nname: ok\n---\nhello\n");
+        let mut subagents = vec![
+            FileComponent { name: "ok".into(), path: ".claude/agents/ok.md".into(), digest: Some(ok_digest), scope: "project".into(), ..Default::default() },
+            FileComponent { name: "../escape".into(), path: ".claude/agents/ok.md".into(), scope: "project".into(), ..Default::default() },
+            FileComponent { name: "trav".into(), path: "../secret.md".into(), scope: "project".into(), ..Default::default() },
+            FileComponent { name: "tampered".into(), path: ".claude/agents/tampered.md".into(), digest: Some("sha256:0000".into()), scope: "project".into(), ..Default::default() },
+        ];
+        #[cfg(unix)]
+        subagents.push(FileComponent { name: "link".into(), path: ".claude/agents/link.md".into(), scope: "project".into(), ..Default::default() });
+        let source = Lockfile { harness: Harness { name: "claude-code".into(), ..Default::default() }, subagent: subagents, ..Default::default() };
+        let reg = Registry::builtin();
+        let o = migrate(&source, &proj.join("harness.lock"), &reg, &ctx, &MigrateOptions { to: "opencode".into(), ..Default::default() }).unwrap();
+        let names: Vec<&str> = o.lock.subagent.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["ok"], "only valid, matching, non-escaping subagent survives: {names:?}");
+        assert!(!o.vendor.iter().any(|f| String::from_utf8_lossy(&f.bytes).contains("SECRET")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_to_stages_before_removing_previous_vendor_dir() {
+        let d = std::env::temp_dir().join(format!("hlock-migrate-saveto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("proj");
+        let existing = proj.join(".hlock/vendor/opencode/migrate/out");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("keep.txt"), "precious").unwrap();
+        let ctx = Ctx { home: d.join("home"), cwd: proj.clone(), env: BTreeMap::new(), path: vec![] };
+        let mut lock = Lockfile::default();
+        // A vendor entry with a traversal path fails staging BEFORE touching `existing`
+        let bad_vendor = vec![VendorFile { rel: ".hlock/vendor/opencode/migrate/../escape.txt".into(), bytes: b"x".to_vec(), executable: false }];
+        assert!(save_to(&mut lock, &bad_vendor, &proj.join("harness.lock"), &proj.join("out.lock"), &ctx, "opencode/migrate").is_err());
+        assert_eq!(std::fs::read_to_string(existing.join("keep.txt")).unwrap(), "precious", "old vendored files must survive a failed save_to");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

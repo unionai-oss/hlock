@@ -76,13 +76,13 @@ pub fn check_plain_name(what: &str, s: &str) -> Result<()> {
     }
 }
 
-/// A relative path that stays inside its base: not absolute, no `..`, not empty.
+/// A relative path that stays inside its base: not absolute, no `..`, no `~` or `\`, not empty.
 pub fn safe_rel(p: &str) -> bool {
     let path = Path::new(p);
     !p.is_empty()
-        && !p.contains('\0')
+        && !p.contains(['\0', '\\'])
+        && !p.starts_with(['/', '~'])
         && !path.is_absolute()
-        && !p.starts_with(['/', '\\'])
         && path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
@@ -110,24 +110,46 @@ pub fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// The real location of `p`: its deepest existing ancestor canonicalized (following
-/// symlinks), with the rest appended.
-pub fn resolve(p: &Path) -> PathBuf {
-    let p = normalize(&absolute(p));
-    let mut base = p.as_path();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(real) = fs::canonicalize(base) {
-            return rest.iter().rev().fold(real, |acc: PathBuf, c| acc.join(c));
-        }
-        match (base.parent(), base.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                base = parent;
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+fn resolve_inner(p: &Path, depth: usize) -> PathBuf {
+    let abs = absolute(p);
+    let mut cur = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::Prefix(pre) => cur.push(pre.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                if let Ok(real) = fs::canonicalize(&cur) {
+                    cur = real;
+                }
             }
-            _ => return p,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(real) = fs::canonicalize(&cur) {
+                    cur = real;
+                } else if depth < MAX_SYMLINK_DEPTH {
+                    if let Ok(target) = fs::read_link(&cur) {
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().map_or_else(|| target.clone(), |parent| parent.join(&target))
+                        };
+                        cur = resolve_inner(&next, depth + 1);
+                    }
+                }
+            }
         }
     }
+    cur
+}
+
+/// The real location of `p`: components walked incrementally from the root,
+/// canonicalizing each existing component or symlink before resolving `..`.
+pub fn resolve(p: &Path) -> PathBuf {
+    resolve_inner(p, 0)
 }
 
 /// `p` made absolute against the current directory.
@@ -267,17 +289,24 @@ pub fn clear_symlink(p: &Path) -> Result<()> {
 /// Read up to `max` bytes of a regular file. Refuses symlinks, FIFOs and devices, so a
 /// workspace file an agent planted can't point the read somewhere else or block it.
 pub fn read_regular(p: &Path, max: usize) -> std::io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(p)?;
-    if !meta.is_file() {
-        let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", p.display())));
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(p)?;
+        if !meta.is_file() {
+            let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", p.display())));
+        }
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts.open(p)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", p.display())));
+    }
     let mut buf = Vec::new();
-    opts.open(p)?.take(max as u64).read_to_end(&mut buf)?;
+    file.take(max as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -290,10 +319,13 @@ pub fn read_regular_text(p: &Path, max: usize) -> std::io::Result<String> {
 /// so symlinks are refused by default and followed when `trust_symlink` is enabled.
 /// FIFOs, sockets, and devices are always refused.
 pub fn read_skill_file(path: &Path, max: usize, trust_symlink: bool) -> std::io::Result<Vec<u8>> {
-    let meta = skill_metadata_fn(trust_symlink)(path)?;
-    if !meta.is_file() {
-        let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", path.display())));
+    #[cfg(not(unix))]
+    {
+        let meta = skill_metadata_fn(trust_symlink)(path)?;
+        if !meta.is_file() {
+            let what = if meta.file_type().is_symlink() { "a symlink" } else { "not a regular file" };
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is {what}", path.display())));
+        }
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -302,8 +334,12 @@ pub fn read_skill_file(path: &Path, max: usize, trust_symlink: bool) -> std::io:
         let flags = if trust_symlink { libc::O_NONBLOCK } else { libc::O_NOFOLLOW | libc::O_NONBLOCK };
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, flags);
     }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
+    }
     let mut buf = Vec::new();
-    opts.open(path)?.take(max as u64).read_to_end(&mut buf)?;
+    file.take(max as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
 
@@ -336,11 +372,14 @@ fn write_via_temp(path: &Path, data: &[u8], private: bool) -> Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
-        // keep an existing file's mode unless the new one must be private
+        // keep an existing regular file's mode unless the new one must be private
+        // (never follow a symlink at `path` to copy permissions from its target)
         #[cfg(unix)]
         if !private {
-            if let Ok(m) = fs::metadata(path) {
-                fs::set_permissions(&tmp, m.permissions())?;
+            if let Ok(m) = fs::symlink_metadata(path) {
+                if m.is_file() {
+                    fs::set_permissions(&tmp, m.permissions())?;
+                }
             }
         }
         fs::rename(&tmp, path)
@@ -423,7 +462,7 @@ mod tests {
             assert!(!plain_name(bad) || bad == "~", "{bad}");
         }
         assert!(safe_rel("a/b.txt") && safe_rel("./a"));
-        for bad in ["", "/etc/passwd", "../x", "a/../../b", "\\x"] {
+        for bad in ["", "/etc/passwd", "../x", "a/../../b", "\\x", "a\\b", "~", "~/x"] {
             assert!(!safe_rel(bad), "{bad}");
         }
     }
@@ -432,12 +471,20 @@ mod tests {
     fn within_sees_through_dotdot_and_symlinks() {
         let d = tmp("within");
         fs::create_dir_all(d.join("root/sub")).unwrap();
+        fs::create_dir_all(d.join("outside/nested")).unwrap();
         assert!(within(&d.join("root"), &d.join("root/sub/new.txt")));
         assert!(!within(&d.join("root"), &d.join("root/../outside")));
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&d, d.join("root/link")).unwrap();
             assert!(!within(&d.join("root"), &d.join("root/link/x")));
+            // symlink followed by `..` must resolve the symlink first, never lexically collapse
+            std::os::unix::fs::symlink(d.join("outside/nested"), d.join("root/outlink")).unwrap();
+            assert!(!within(&d.join("root"), &d.join("root/outlink/../target")));
+            assert!(!within(&d.join("root"), &d.join("root/outlink/../../escape")));
+            // dangling symlink followed by `..` also resolves outside root
+            std::os::unix::fs::symlink(d.join("outside/missing"), d.join("root/dangling")).unwrap();
+            assert!(!within(&d.join("root"), &d.join("root/dangling/../target")));
         }
         let _ = fs::remove_dir_all(&d);
     }
@@ -513,7 +560,9 @@ mod tests {
 
         let fifo = std::ffi::CString::new(base.join("pipe").to_string_lossy().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
         assert!(read_skill_file(&base.join("pipe"), 100, true).is_err());
         let _ = fs::remove_dir_all(&base);
     }
@@ -528,7 +577,9 @@ mod tests {
         assert!(read_regular(&d.join("l"), 100).is_err());
         let fifo = std::ffi::CString::new(d.join("p").to_string_lossy().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
         assert!(read_regular(&d.join("p"), 100).is_err());
         let _ = fs::remove_dir_all(&d);
     }
@@ -545,7 +596,16 @@ mod tests {
         write_atomic(&d.join("e"), "new").unwrap();
         assert_eq!(fs::read_to_string(d.join("e")).unwrap(), "new");
         assert_eq!(fs::metadata(d.join("e")).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(fs::read_dir(&d).unwrap().count(), 2); // no temp files left
+        // replacing a symlink must not copy permissions from the symlink's target
+        fs::write(d.join("target"), "t").unwrap();
+        fs::set_permissions(d.join("target"), fs::Permissions::from_mode(0o777)).unwrap();
+        std::os::unix::fs::symlink(d.join("target"), d.join("sym")).unwrap();
+        write_atomic(&d.join("sym"), "replaced").unwrap();
+        assert!(!fs::symlink_metadata(d.join("sym")).unwrap().file_type().is_symlink());
+        assert_ne!(fs::metadata(d.join("sym")).unwrap().permissions().mode() & 0o777, 0o777);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 4); // no temp files left
+        // read_regular refuses directories via opened-fd metadata check
+        assert!(read_regular(&d, 100).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

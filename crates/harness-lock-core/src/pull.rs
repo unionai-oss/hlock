@@ -237,24 +237,230 @@ pub(crate) fn sanitize(s: &str) -> String {
 // git
 // --------------------------------------------------------------------------- //
 
+/// Protocols allowed for remote git pulls (no `file://`).
+const REMOTE_GIT_PROTOCOLS: &str = "git:http:https:ssh";
+/// Protocols allowed when the user directly passes a local path or `file://` URL.
+const LOCAL_GIT_PROTOCOLS: &str = "file:git:http:https:ssh";
+
+/// Whether `url` refers to a local filesystem repository (`file://...` or a local path).
+pub(crate) fn is_local_git_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.to_ascii_lowercase().starts_with("file://") {
+        return true;
+    }
+    if !u.contains("://") {
+        let before_slash = u.split('/').next().unwrap_or("");
+        if !before_slash.contains(':') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `url` matches a local `file://` mirror explicitly configured by the user via
+/// `HLOCK_GITHUB_URL` or `HLOCK_GITLAB_URL` (e.g. in tests or air-gapped setups).
+fn matches_user_local_mirror(url: &str) -> bool {
+    ["HLOCK_GITHUB_URL", "HLOCK_GITLAB_URL"].iter().any(|var| {
+        std::env::var(var)
+            .ok()
+            .filter(|v| v.trim().to_ascii_lowercase().starts_with("file://"))
+            .is_some_and(|v| {
+                let base = v.trim().trim_end_matches('/');
+                url == base || url.starts_with(&format!("{base}/"))
+            })
+    })
+}
+
+/// The `GIT_ALLOW_PROTOCOL` value for `url`: `file` is included only when `allow_local`
+/// is true and `url` itself is a local path or `file://` URL, or when `url` comes from a
+/// user-configured `file://` `HLOCK_GITHUB_URL` / `HLOCK_GITLAB_URL` override.
+pub(crate) fn git_protocols_for(url: &str, allow_local: bool) -> &'static str {
+    if (allow_local && is_local_git_url(url)) || matches_user_local_mirror(url) {
+        LOCAL_GIT_PROTOCOLS
+    } else {
+        REMOTE_GIT_PROTOCOLS
+    }
+}
+
+/// Whether a raw `pull` spec returned by a remote registry points directly at a local
+/// filesystem / `file://` git source (ignoring user-configured `HLOCK_GITHUB_URL` /
+/// `HLOCK_GITLAB_URL` mirrors for `github:`/`gitlab:` shorthands).
+pub(crate) fn is_local_git_spec(spec: &str) -> bool {
+    let raw = spec.trim();
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("github:") || lower.starts_with("gitlab:") {
+        return false;
+    }
+    let rest = raw.strip_prefix("git:").unwrap_or(raw);
+    is_local_git_url(rest)
+}
+
+/// Create a directory readable/writable only by the current user (`0700` on Unix).
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// Extract `(scheme, host, user, pass)` from an `http(s)://user[:pass]@host/...` URL.
+fn extract_http_credentials(url: &str) -> Option<(String, String, String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let (userinfo, host) = authority.rsplit_once('@')?;
+    if host.is_empty() || userinfo.is_empty() {
+        return None;
+    }
+    let (user, pass) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (userinfo, ""),
+    };
+    Some((scheme.to_ascii_lowercase(), host.to_string(), user.to_string(), pass.to_string()))
+}
+
+/// Ephemeral git credentials stored in a `0700` directory with a `0600` file, passed to
+/// `git` via `GIT_CONFIG_*` environment variables so tokens never appear in process `argv`
+/// or `.git/config`. Removed on drop.
+pub(crate) struct GitAuth {
+    dir: Option<PathBuf>,
+    cred_file: Option<PathBuf>,
+    secrets: Vec<String>,
+}
+
+impl GitAuth {
+    pub(crate) fn none() -> Self {
+        GitAuth { dir: None, cred_file: None, secrets: Vec::new() }
+    }
+
+    pub(crate) fn for_url(fetch_url: &str) -> Result<Self> {
+        let Some((scheme, host, user, pass)) = extract_http_credentials(fetch_url) else {
+            return Ok(Self::none());
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("hlock-git-auth-{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        create_private_dir(&dir).map_err(|e| crate::error::io_at(&dir, e))?;
+        let cred_file = dir.join("credentials");
+        let encode = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for b in s.bytes() {
+                if matches!(b, b'@' | b':' | b'/' | b'?' | b'#' | b'\r' | b'\n') {
+                    out.push_str(&format!("%{b:02X}"));
+                } else {
+                    out.push(b as char);
+                }
+            }
+            out
+        };
+        let line = format!("{scheme}://{}:{}@{host}\n", encode(&user), encode(&pass));
+        if let Err(e) = crate::fsutil::write_private(&cred_file, &line) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(crate::error::at(&cred_file, e));
+        }
+        let mut secrets = Vec::new();
+        if !pass.is_empty() {
+            secrets.push(pass);
+        } else if !user.is_empty() {
+            secrets.push(user);
+        }
+        Ok(GitAuth { dir: Some(dir), cred_file: Some(cred_file), secrets })
+    }
+
+    pub(crate) fn apply(&self, cmd: &mut Command) {
+        let Some(cred_file) = &self.cred_file else {
+            return;
+        };
+        let base: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let escaped = cred_file.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        cmd.env("GIT_CONFIG_COUNT", (base + 2).to_string())
+            .env(format!("GIT_CONFIG_KEY_{base}"), "credential.helper")
+            .env(format!("GIT_CONFIG_VALUE_{base}"), "")
+            .env(format!("GIT_CONFIG_KEY_{}", base + 1), "credential.helper")
+            .env(format!("GIT_CONFIG_VALUE_{}", base + 1), format!("store --file=\"{escaped}\""));
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let mut out = redact_urls(text);
+        for s in &self.secrets {
+            if !s.is_empty() {
+                out = out.replace(s, "[REDACTED]");
+            }
+        }
+        out
+    }
+}
+
+impl Drop for GitAuth {
+    fn drop(&mut self) {
+        if let Some(d) = &self.dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 /// How long one git command may take.
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+fn git(dir: &Path, args: &[&str], protocols: &str, auth: &GitAuth) -> Result<String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         // no transport helpers (`ext::`, `fd::`) from a source someone else wrote
-        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
+        .env("GIT_ALLOW_PROTOCOL", protocols)
         .stdin(Stdio::null());
+    auth.apply(&mut cmd);
     let limits = crate::process::Limits::timeout(GIT_TIMEOUT);
     let out = crate::process::run(cmd, &limits).map_err(|e| Error::Pull(format!("can't run git: {e} (hlock pull needs git on PATH)")))?;
     if !out.success {
-        let err = if out.timed_out { format!("timed out after {}s", GIT_TIMEOUT.as_secs()) } else { redact_urls(out.stderr_text().trim()) };
+        let err = if out.timed_out { format!("timed out after {}s", GIT_TIMEOUT.as_secs()) } else { auth.redact(out.stderr_text().trim()) };
         return Err(Error::Pull(format!("git {} failed: {err}", args.first().unwrap_or(&""))));
     }
     Ok(out.stdout_text().trim().to_string())
+}
+
+fn redact_url_query(url: &str) -> String {
+    let Some((before, query_and_frag)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let (query, frag) = match query_and_frag.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query_and_frag, None),
+    };
+    let mut changed = false;
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if let Some((k, v)) = pair.split_once('=') {
+                let kl = k.to_ascii_lowercase();
+                if !v.is_empty()
+                    && matches!(
+                        kl.as_str(),
+                        "token" | "access_token" | "private_token" | "api_key" | "apikey" | "key" | "secret" | "password" | "auth" | "sig" | "signature" | "x-amz-credential" | "x-amz-signature"
+                    )
+                {
+                    changed = true;
+                    return format!("{k}=[REDACTED]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect();
+    if !changed {
+        return url.to_string();
+    }
+    match frag {
+        Some(f) => format!("{before}?{}#{f}", parts.join("&")),
+        None => format!("{before}?{}", parts.join("&")),
+    }
 }
 
 /// `text` with credentials taken out of every URL in it (git echoes the remote it failed on).
@@ -265,7 +471,7 @@ pub(crate) fn redact_urls(text: &str) -> String {
         let start = rest[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || "+.-".contains(c))).map_or(0, |j| j + 1);
         let end = rest[i..].find(|c: char| c.is_whitespace() || "'\"`<>".contains(c)).map_or(rest.len(), |j| i + j);
         out.push_str(&rest[..start]);
-        out.push_str(&strip_credentials(&rest[start..end]));
+        out.push_str(&redact_url_query(&strip_credentials(&rest[start..end])));
         rest = &rest[end..];
     }
     out.push_str(rest);
@@ -282,9 +488,11 @@ impl Drop for Checkout {
 }
 
 pub(crate) fn scratch_dir() -> Result<Checkout> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("hlock-pull-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir).map_err(|e| crate::error::io_at(&dir, e))?;
+    let dir = std::env::temp_dir().join(format!("hlock-pull-{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    create_private_dir(&dir).map_err(|e| crate::error::io_at(&dir, e))?;
     Ok(Checkout(dir))
 }
 
@@ -296,13 +504,18 @@ fn in_repo(path: Option<&str>, rel: &str) -> String {
 }
 
 /// Shallow-fetch `src` and check out only its lock files. Returns the resolved commit.
-fn fetch(src: &Source, dir: &Path) -> Result<String> {
-    git(dir, &["init", "-q"])?;
-    // `--` keeps a URL or ref from being read as an option (parse rejects a leading '-' too)
-    let url = if src.fetch_url.is_empty() { &src.url } else { &src.fetch_url };
-    git(dir, &["remote", "add", "--", "origin", url])?;
+fn fetch(src: &Source, dir: &Path, allow_local: bool) -> Result<String> {
+    let fetch_url = if src.fetch_url.is_empty() { &src.url } else { &src.fetch_url };
+    if !allow_local && is_local_git_url(fetch_url) && !matches_user_local_mirror(fetch_url) {
+        return Err(Error::Pull(format!("refusing local git source {:?} from a remote registry", src.url)));
+    }
+    let protocols = git_protocols_for(fetch_url, allow_local);
+    let auth = GitAuth::for_url(fetch_url)?;
+    git(dir, &["init", "-q"], protocols, &auth)?;
+    // `--` keeps a URL or ref from being read as an option; credentials go via GitAuth, never argv
+    git(dir, &["remote", "add", "--", "origin", &src.url], protocols, &auth)?;
     let reference = src.reference.as_deref().unwrap_or("HEAD");
-    if let Err(e) = git(dir, &["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", "--", reference]) {
+    if let Err(e) = git(dir, &["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", "--", reference], protocols, &auth) {
         let hint = if src.reference.is_some() {
             format!("check that {reference:?} is a branch, tag, or full commit SHA, and that `git ls-remote {}` works", src.url)
         } else {
@@ -324,9 +537,9 @@ fn fetch(src: &Source, dir: &Path) -> Result<String> {
     patterns.extend(SETUP_FILES.iter().chain(["apm.yaml"].iter()).filter(|f| **f != crate::LOCKFILE_PATH).map(|f| in_repo(setup_dir, f)));
     let mut args = vec!["sparse-checkout", "set", "--no-cone"];
     args.extend(patterns.iter().map(String::as_str));
-    git(dir, &args)?;
-    git(dir, &["checkout", "-q", "FETCH_HEAD"])?;
-    git(dir, &["rev-parse", "HEAD"])
+    git(dir, &args, protocols, &auth)?;
+    git(dir, &["checkout", "-q", "FETCH_HEAD"], protocols, &auth)?;
+    git(dir, &["rev-parse", "HEAD"], protocols, &auth)
 }
 
 /// The lock to pull from a checkout, and the other harness locks next to it.
@@ -550,10 +763,12 @@ fn relocate(old: &str, ns: Option<&str>, harness: &str) -> String {
     }
 }
 
-/// A sibling of `p` for staging or setting aside (`.<name>.hlock-<tag>-<pid>`).
+/// A sibling of `p` for staging or setting aside (`.<name>.hlock-<tag>-<pid>-<n>`).
 fn beside(p: &Path, tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    p.with_file_name(format!(".{name}.hlock-{tag}-{}", std::process::id()))
+    p.with_file_name(format!(".{name}.hlock-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Put the staged vendor directory `staged` in place of `vdir`: set the old one aside,
@@ -609,13 +824,30 @@ fn same_repo(a: &str, b: &str) -> bool {
 // the store: ~/.hlock/pulls/<name>/
 // --------------------------------------------------------------------------- //
 
-/// hlock's global directory: `HLOCK_HOME`, else `~/.hlock`.
+/// hlock's global directory: `HLOCK_HOME`, else `~/.hlock` (falling back to a temp
+/// directory rather than a relative `.hlock` in the working directory if no home is set).
 pub fn home_dir() -> PathBuf {
-    if let Some(h) = std::env::var_os("HLOCK_HOME").filter(|v| !v.is_empty()) {
+    home_dir_from(
+        std::env::var_os("HLOCK_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn home_dir_from(
+    hlock_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    userprofile: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(h) = hlock_home.filter(|v| !v.is_empty()) {
         return PathBuf::from(h);
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-    home.join(".hlock")
+    let base = home
+        .filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".hlock")
 }
 
 /// Where pulled locks live: one directory per name, laid out like the repo it came from
@@ -714,12 +946,22 @@ pub fn pull(spec: &str, target: &Target, force: bool) -> Result<PullOutcome> {
 /// [`pull`], letting through hidden characters in the files `allow_hidden` names
 /// (`--allow-hidden FILE`); the lock records the exception (`scan = "allowed:critical"`).
 pub fn pull_allowing(spec: &str, target: &Target, force: bool, allow_hidden: &[String]) -> Result<PullOutcome> {
+    pull_allowing_with(spec, target, force, allow_hidden, true)
+}
+
+/// [`pull_allowing`] for git sources supplied by a remote registry: local paths and
+/// `file://` URLs are refused and `file` is omitted from `GIT_ALLOW_PROTOCOL`.
+pub(crate) fn pull_remote_allowing(spec: &str, target: &Target, force: bool, allow_hidden: &[String]) -> Result<PullOutcome> {
+    pull_allowing_with(spec, target, force, allow_hidden, false)
+}
+
+fn pull_allowing_with(spec: &str, target: &Target, force: bool, allow_hidden: &[String], allow_local: bool) -> Result<PullOutcome> {
     let src = parse(spec)?;
     if let Target::Store(Some(n)) = target {
         check_name(n)?;
     }
     let scratch = scratch_dir()?;
-    let commit = fetch(&src, &scratch.0)?;
+    let commit = fetch(&src, &scratch.0, allow_local)?;
     let (remote_lock, others) = choose_lock(&src, &scratch.0)?;
     let pulled = git_pulled(&src, &scratch.0, &remote_lock, &commit);
     let others = others.into_iter().map(|p| OtherLock { source: with_path(&src, &p), path: p }).collect();
@@ -813,7 +1055,7 @@ pub(crate) fn place(f: Fetched<'_>, target: &Target, force: bool, allow_hidden: 
         return Err(Error::Lockfile(format!("{} vendors {p:?}, which isn't a path inside the repository; refusing to pull it", src.spec)));
     }
     if is_git {
-        checkout_paths(root, &lock_dir_rel, &paths)?;
+        checkout_paths(root, &lock_dir_rel, &paths, &src)?;
     }
     let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let vdir = match (&ns, target) {
@@ -934,15 +1176,18 @@ pub(crate) fn place(f: Fetched<'_>, target: &Target, force: bool, allow_hidden: 
 }
 
 /// Check out `paths` (relative to the lock's directory `lock_dir_rel`) in a sparse checkout.
-fn checkout_paths(root: &Path, lock_dir_rel: &Path, paths: &[String]) -> Result<()> {
+fn checkout_paths(root: &Path, lock_dir_rel: &Path, paths: &[String], src: &Source) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
+    let fetch_url = if src.fetch_url.is_empty() { &src.url } else { &src.fetch_url };
+    let protocols = git_protocols_for(fetch_url, true);
+    let auth = GitAuth::for_url(fetch_url)?;
     let rel = |p: &str| format!("/{}", lock_dir_rel.join(p).to_string_lossy().trim_start_matches('/'));
     let patterns: Vec<String> = paths.iter().map(|p| rel(p)).collect();
     let mut args = vec!["sparse-checkout", "add"];
     args.extend(patterns.iter().map(String::as_str));
-    git(root, &args).map(|_| ())
+    git(root, &args, protocols, &auth).map(|_| ())
 }
 
 /// What [`pull_into`] wrote.
@@ -969,9 +1214,19 @@ pub const EVALS_WARNING: &str = "eval packs run commands when graded, and their 
 /// Pull the setup at a git `spec` and write its files (the lock, the files it vendors,
 /// `harness.toml`, `apm.yml`, `apm.lock.yaml`) into the directory `into`.
 pub fn pull_into(spec: &str, into: &Path, force: bool, allow_hidden: &[String]) -> Result<IntoOutcome> {
+    pull_into_with(spec, into, force, allow_hidden, true)
+}
+
+/// [`pull_into`] for git sources supplied by a remote registry: local paths and `file://`
+/// URLs are refused and `file` is omitted from `GIT_ALLOW_PROTOCOL`.
+pub(crate) fn pull_remote_into(spec: &str, into: &Path, force: bool, allow_hidden: &[String]) -> Result<IntoOutcome> {
+    pull_into_with(spec, into, force, allow_hidden, false)
+}
+
+fn pull_into_with(spec: &str, into: &Path, force: bool, allow_hidden: &[String], allow_local: bool) -> Result<IntoOutcome> {
     let src = parse(spec)?;
     let scratch = scratch_dir()?;
-    let commit = fetch(&src, &scratch.0)?;
+    let commit = fetch(&src, &scratch.0, allow_local)?;
     let lock = match choose_lock(&src, &scratch.0) {
         Ok((l, _)) => Some(l),
         // a setup of APM files only has no lock
@@ -1017,7 +1272,7 @@ pub(crate) fn place_into(f: Fetched<'_>, base: &Path, into: &Path, force: bool, 
         }
         if is_git {
             let rel = base.strip_prefix(root).map(Path::to_path_buf).unwrap_or_default().join(dir);
-            checkout_paths(root, &rel, &paths)?;
+            checkout_paths(root, &rel, &paths, &src)?;
         }
         for p in &paths {
             let p = &in_dir(dir, p);
@@ -1107,27 +1362,118 @@ pub(crate) fn place_into(f: Fetched<'_>, base: &Path, into: &Path, force: bool, 
             if existing.len() == 1 { "it" } else { "them" }
         )));
     }
-    for p in packs_there {
-        let dest = into.join(p);
-        crate::fsutil::check_within(p, into, &dest)?;
-        let gone = match std::fs::symlink_metadata(&dest) {
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dest),
-            _ => std::fs::remove_file(&dest),
-        };
-        gone.map_err(|e| crate::error::io_at(&dest, e))?;
-    }
     let lock_name = remote_lock.as_ref().and_then(|l| l.file_name()).map(|n| n.to_string_lossy().into_owned());
-    for (from, to) in &files {
-        let dest = into.join(to);
-        crate::fsutil::check_within(to, into, &dest)?;
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+    for p in &eval_packs {
+        crate::fsutil::check_within(p, into, &into.join(p))?;
+    }
+    for (_, to) in &files {
+        crate::fsutil::check_within(to, into, &into.join(to))?;
+    }
+    // Stage new eval packs and files before replacing any existing ones so a failure
+    // partway through leaves existing data intact.
+    let mut staged_packs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let stage_res: Result<()> = (|| {
+        for p in &eval_packs {
+            let dest = into.join(p);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+            }
+            let staged = beside(&dest, "new");
+            std::fs::create_dir_all(&staged).map_err(|e| crate::error::io_at(&staged, e))?;
+            staged_packs.push((staged.clone(), dest));
+            let prefix = format!("{p}/");
+            for (from, to) in &files {
+                if let Some(rel) = to.strip_prefix(&prefix) {
+                    let out = staged.join(rel);
+                    if let Some(parent) = out.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+                    }
+                    std::fs::copy(base.join(from), &out).map_err(|e| crate::error::io_at(&out, e))?;
+                }
+            }
         }
-        if Some(to) == lock_name.as_ref() {
-            continue;
+        for (from, to) in &files {
+            if in_pack(to) || Some(to) == lock_name.as_ref() {
+                continue;
+            }
+            let dest = into.join(to);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+            }
+            let tmp = beside(&dest, "new");
+            std::fs::copy(base.join(from), &tmp).map_err(|e| crate::error::io_at(&tmp, e))?;
+            staged_files.push((tmp, dest));
         }
-        let _ = std::fs::remove_file(&dest);
-        std::fs::copy(base.join(from), &dest).map_err(|e| crate::error::io_at(&dest, e))?;
+        Ok(())
+    })();
+    if let Err(e) = stage_res {
+        for (staged, _) in &staged_packs {
+            let _ = std::fs::remove_dir_all(staged);
+        }
+        for (tmp, _) in &staged_files {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    let mut swapped_packs: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut pack_iter = staged_packs.into_iter();
+    while let Some((staged, dest)) = pack_iter.next() {
+        let old = beside(&dest, "old");
+        let had_old = std::fs::symlink_metadata(&dest).is_ok();
+        if had_old {
+            if let Err(e) = std::fs::rename(&dest, &old) {
+                let _ = std::fs::remove_dir_all(&staged);
+                for (rem, _) in pack_iter {
+                    let _ = std::fs::remove_dir_all(rem);
+                }
+                for (s, d, o) in swapped_packs.into_iter().rev() {
+                    let _ = std::fs::rename(&d, &s);
+                    if let Some(old_p) = o {
+                        let _ = std::fs::rename(&old_p, &d);
+                    }
+                    let _ = std::fs::remove_dir_all(&s);
+                }
+                for (tmp, _) in &staged_files {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return Err(crate::error::io_at(&dest, e));
+            }
+        }
+        if let Err(e) = std::fs::rename(&staged, &dest) {
+            if had_old {
+                let _ = std::fs::rename(&old, &dest);
+            }
+            let _ = std::fs::remove_dir_all(&staged);
+            for (rem, _) in pack_iter {
+                let _ = std::fs::remove_dir_all(rem);
+            }
+            for (s, d, o) in swapped_packs.into_iter().rev() {
+                let _ = std::fs::rename(&d, &s);
+                if let Some(old_p) = o {
+                    let _ = std::fs::rename(&old_p, &d);
+                }
+                let _ = std::fs::remove_dir_all(&s);
+            }
+            for (tmp, _) in &staged_files {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(crate::error::io_at(&dest, e));
+        }
+        swapped_packs.push((staged, dest, had_old.then_some(old)));
+    }
+    for (_, _, old) in swapped_packs {
+        if let Some(old_p) = old {
+            let _ = std::fs::remove_dir_all(&old_p).or_else(|_| std::fs::remove_file(&old_p));
+        }
+    }
+    for (idx, (tmp, dest)) in staged_files.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, dest) {
+            for (rem, _) in &staged_files[idx..] {
+                let _ = std::fs::remove_file(rem);
+            }
+            return Err(crate::error::io_at(dest, e));
+        }
     }
     if let (Some(l), Some(name)) = (lock.as_mut(), lock_name) {
         let mut pulled = pulled;
@@ -1332,6 +1678,89 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(project.join(".hlock/vendor")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["pi"]);
         assert!(vdir.join("skills/ok/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn remote_registry_pull_refuses_file_protocol_and_beside_is_unique() {
+        let d = tmp("remote-proto");
+        let spec = repo(&d, &format!("{HEAD}[harness]\nname = \"pi\"\n"), |_| {});
+        let project = d.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let e = pull_remote_allowing(&spec, &Target::File(project.join("harness.lock")), false, &[]).unwrap_err().to_string();
+        assert!(e.contains("refusing local git source"), "{e}");
+        assert_eq!(git_protocols_for("https://github.com/a/b.git", true), REMOTE_GIT_PROTOCOLS);
+        assert_eq!(git_protocols_for("file:///tmp/repo", false), REMOTE_GIT_PROTOCOLS);
+        assert_eq!(git_protocols_for("file:///tmp/repo", true), LOCAL_GIT_PROTOCOLS);
+        assert_ne!(beside(&project.join("x"), "new"), beside(&project.join("x"), "new"));
+        // home_dir does not fall back to relative ".hlock" when HOME and USERPROFILE are unset
+        let fallback = home_dir_from(None, None, None);
+        assert!(fallback.is_absolute(), "fallback home_dir must be absolute: {}", fallback.display());
+        assert_eq!(fallback, std::env::temp_dir().join(".hlock"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_auth_uses_private_permissions_and_redacts_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let auth = GitAuth::for_url("https://user:s3cr3t_tok@github.com/a/b.git").unwrap();
+        let dir = auth.dir.clone().unwrap();
+        let file = auth.cred_file.clone().unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            auth.redact("fatal: https://user:s3cr3t_tok@github.com/a/b.git?token=xyz failed with s3cr3t_tok"),
+            "fatal: https://github.com/a/b.git?token=[REDACTED] failed with [REDACTED]"
+        );
+        drop(auth);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn place_into_replaces_eval_packs_atomically_without_losing_old_on_failure() {
+        let d = tmp("place-into");
+        let base = d.join("src");
+        let into = d.join("into");
+        std::fs::create_dir_all(base.join("evals")).unwrap();
+        std::fs::create_dir_all(into.join("evals")).unwrap();
+        std::fs::write(base.join("harness.toml"), "[project]\nname = \"x\"\n").unwrap();
+        std::fs::write(base.join("evals/pack.toml"), "[pack]\nname = \"new\"\n").unwrap();
+        std::fs::write(into.join("evals/pack.toml"), "[pack]\nname = \"old\"\n").unwrap();
+        std::fs::write(into.join("harness.toml"), "[project]\nname = \"old\"\n").unwrap();
+        let src = Source { spec: "a/b".into(), url: "https://reg.example.com/a/b".into(), fetch_url: String::new(), reference: None, path: None, owner: "b".into() };
+        // trigger a staging failure by listing a missing eval file: existing evals/ and harness.toml must stay intact
+        let bad = Fetched {
+            src: src.clone(),
+            root: &base,
+            commit: "1.0.0".into(),
+            remote_lock: None,
+            others: Vec::new(),
+            git: false,
+            pulled: json!({}),
+            digest: Some("sha256:00".into()),
+            eval_packs: vec!["evals".into()],
+            eval_files: vec!["evals/pack.toml".into(), "evals/missing.txt".into()],
+        };
+        assert!(place_into(bad, &base, &into, true, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(into.join("evals/pack.toml")).unwrap(), "[pack]\nname = \"old\"\n");
+        assert_eq!(std::fs::read_to_string(into.join("harness.toml")).unwrap(), "[project]\nname = \"old\"\n");
+        // valid replacement succeeds and leaves no staging directories behind
+        let ok = Fetched {
+            src,
+            root: &base,
+            commit: "1.0.0".into(),
+            remote_lock: None,
+            others: Vec::new(),
+            git: false,
+            pulled: json!({}),
+            digest: Some("sha256:00".into()),
+            eval_packs: vec!["evals".into()],
+            eval_files: vec!["evals/pack.toml".into()],
+        };
+        place_into(ok, &base, &into, true, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(into.join("evals/pack.toml")).unwrap(), "[pack]\nname = \"new\"\n");
+        assert_eq!(std::fs::read_to_string(into.join("harness.toml")).unwrap(), "[project]\nname = \"x\"\n");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

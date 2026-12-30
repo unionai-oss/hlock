@@ -205,6 +205,7 @@ impl Body<'_> {
                 let fmt = if !c.pointers.is_empty() { "json" } else if c.format == "jsonc" { "json" } else { c.format.as_str() };
                 matches!(crate::capture::read_config(path, fmt), Ok(Some(doc)) if crate::hash::content_hash(&doc) == want)
             }
+            Body::Skill(s) if path.is_dir() => crate::capture::skill_digest(path, s) == want,
             _ => crate::deps::content_digest(path).ok().as_deref() == Some(want),
         }
     }
@@ -569,5 +570,27 @@ mod tests {
         let hunks = c["files"][0]["hunks"].as_str().unwrap();
         assert!(hunks.contains("-old text") && hunks.contains("+new text"), "{hunks}");
         assert!(sides(&d.join("harness.lock"), Some("--output=/tmp/x"), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_body_matches_respects_follows_symlinks() {
+        let d = tmp("skill-symlink");
+        std::fs::create_dir_all(d.join("sk")).unwrap();
+        std::fs::write(d.join("sk/SKILL.md"), "ok\n").unwrap();
+        std::fs::write(d.join("shared.md"), "linked\n").unwrap();
+        std::os::unix::fs::symlink(d.join("shared.md"), d.join("sk/extra.md")).unwrap();
+        let mut s = Skill {
+            name: "review".into(),
+            symlinks: Some("follow".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        s.digest = Some(crate::capture::skill_digest(&d.join("sk"), &s));
+        assert!(Body::Skill(&s).matches(&d.join("sk")));
+        // without symlinks = "follow", the same digest (which includes extra.md) must not match
+        let s_no_follow = Skill { symlinks: None, ..s.clone() };
+        assert!(!Body::Skill(&s_no_follow).matches(&d.join("sk")));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
