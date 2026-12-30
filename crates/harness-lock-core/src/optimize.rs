@@ -118,10 +118,37 @@ impl Optimizer {
         };
         json!({"name": self.name, "options": self.options, "object": object, "command": command})
     }
+
+    /// The executable this optimizer runs when it isn't a built-in handler with no
+    /// project-defined interpreter: a `command`, a `module:attr` Python object, or
+    /// `harness2`'s `options.python`. Must be approved in [`crate::trust::TrustStore`]
+    /// before hlock runs it.
+    pub fn trust_executable(&self) -> Option<crate::trust::Executable> {
+        match &self.runner {
+            OptimizerRunner::Command(argv) if !argv.is_empty() => crate::trust::backend_executable("optimizer", &self.name, Some(argv.as_slice()), None),
+            OptimizerRunner::Python { object: Some(obj) } => crate::trust::backend_executable("optimizer", &self.name, None, Some(obj.as_str())),
+            OptimizerRunner::Python { object: None } if self.name == "harness2" => {
+                let py = self.options.get("python").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+                let argv = [py.to_string()];
+                crate::trust::backend_executable("optimizer", &self.name, Some(argv.as_slice()), None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Fail unless this optimizer is built in (without a project-defined interpreter) or
+    /// approved on this machine.
+    pub fn require_trusted(&self) -> Result<()> {
+        if let Some(exe) = self.trust_executable() {
+            crate::trust::require_approved(&exe, &crate::profiles::Ctx::from_process())?;
+        }
+        Ok(())
+    }
 }
 
 const MAX_COMPONENT_BYTES: usize = 15 * 1024;
 const MAX_CHANGED_LINES: usize = 120;
+const MAX_READ_COMPONENT_BYTES: usize = 4 * 1024 * 1024;
 
 fn err(m: impl Into<String>) -> Error {
     Error::Tuning(m.into())
@@ -297,7 +324,7 @@ pub fn candidate_digest(dir: &Path) -> String {
 /// component) and their bytes.
 fn components_in(dir: &Path) -> Result<BTreeMap<String, BTreeMap<String, Vec<u8>>>> {
     let mut out = BTreeMap::new();
-    let read = |p: &Path| std::fs::read(p).map_err(|e| crate::error::io_at(p, e));
+    let read = |p: &Path| crate::fsutil::read_regular(p, MAX_READ_COMPONENT_BYTES).map_err(|e| crate::error::io_at(p, e));
     for rel in crate::capture::walk_files(&dir.join("instructions")) {
         let rel = rel.to_string_lossy().replace('\\', "/");
         let bytes = read(&dir.join("instructions").join(&rel))?;
@@ -536,6 +563,43 @@ pub struct Session {
     pub used: Usage,
 }
 
+struct SessionLock(PathBuf);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl SessionLock {
+    fn acquire(dir: &Path) -> Result<SessionLock> {
+        let path = dir.join(".session.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(SessionLock(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(m) = std::fs::symlink_metadata(&path) {
+                        if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(60)) {
+                            let _ = std::fs::remove_file(&path);
+                            continue;
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(err(format!("timed out waiting for session lock {}", path.display())));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(crate::error::io_at(&path, e)),
+            }
+        }
+    }
+}
+
 impl Session {
     pub fn dir(workdir: &Path, id: &str) -> PathBuf {
         workdir.join("tune").join(id)
@@ -548,6 +612,16 @@ impl Session {
 
     pub fn save(&self, dir: &Path) -> Result<()> {
         crate::fsutil::write_atomic(&dir.join("session.json"), serde_json::to_string_pretty(self)? + "\n")
+    }
+
+    /// Atomically read-modify-write `session.json` under an exclusive `.session.lock`,
+    /// so concurrent `hlock tune eval` processes never lose budget updates.
+    pub fn update<T>(dir: &Path, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+        let _guard = SessionLock::acquire(dir)?;
+        let mut s = Session::load(dir)?;
+        let out = f(&mut s)?;
+        s.save(dir)?;
+        Ok(out)
     }
 
     /// Whether the budget allows another trial.
@@ -619,15 +693,36 @@ pub fn evaluate(dir: &Path, candidate: &Path, split: &str, tasks: Option<&[Strin
     validate(&seed_dir, &spec, candidate)?;
     // trials run on a snapshot, so a candidate the optimizer edits later isn't the one cached
     let digest = candidate_digest(candidate);
-    let snap = dir.join("candidates").join(digest.trim_start_matches("sha256:").chars().take(12).collect::<String>());
+    let short_digest: String = digest.trim_start_matches("sha256:").chars().take(12).collect();
+    let cands_dir = dir.join("candidates");
+    let snap = cands_dir.join(&short_digest);
     if !snap.join("bundle.json").is_file() {
-        let _ = std::fs::remove_dir_all(&snap);
-        for sub in ["instructions", "skills"] {
-            if candidate.join(sub).is_dir() {
-                crate::fsutil::copy_tree(&candidate.join(sub), &snap.join(sub))?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::fs::create_dir_all(&cands_dir)?;
+        let stage = cands_dir.join(format!(".{short_digest}.hlock-tmp-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        let copied = (|| -> Result<()> {
+            std::fs::create_dir_all(&stage)?;
+            for sub in ["instructions", "skills", "subagents", "scripts", "middleware"] {
+                if candidate.join(sub).is_dir() {
+                    crate::fsutil::copy_tree(&candidate.join(sub), &stage.join(sub))?;
+                }
+            }
+            std::fs::copy(seed_dir.join("bundle.json"), stage.join("bundle.json"))?;
+            Ok(())
+        })();
+        if let Err(e) = copied {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&stage, &snap) {
+            let _ = std::fs::remove_dir_all(&stage);
+            if !snap.join("bundle.json").is_file() {
+                return Err(e.into());
             }
         }
-        std::fs::copy(seed_dir.join("bundle.json"), snap.join("bundle.json"))?;
     }
     let (mut resolver, _, all) = session_resolver(&session)?;
     let base_lock = session.lock.as_deref().filter(|p| p.is_file()).map(Lockfile::load).transpose()?;
@@ -645,6 +740,11 @@ pub fn evaluate(dir: &Path, candidate: &Path, split: &str, tasks: Option<&[Strin
                 dir.join("cache").join(format!("{}.json", &key[..32])).is_file()
             };
             if !key_cached {
+                let fresh = {
+                    let _guard = SessionLock::acquire(dir)?;
+                    Session::load(dir)?
+                };
+                session = fresh;
                 if let Some(why) = session.exhausted() {
                     stopped = Some(why);
                     break 'run;
@@ -652,9 +752,11 @@ pub fn evaluate(dir: &Path, candidate: &Path, split: &str, tasks: Option<&[Strin
             }
             let (r, cached) = cached_trial(dir, &resolver, &stack, task, u64::from(t))?;
             if !cached {
-                session.used.rollouts += 1;
-                session.used.usd += r.cost_usd;
-                session.save(dir)?;
+                session = Session::update(dir, |s| {
+                    s.used.rollouts += 1;
+                    s.used.usd += r.cost_usd;
+                    Ok(s.clone())
+                })?;
             }
             let short: String = stack.hash().trim_start_matches("sha256:").chars().take(12).collect();
             results.push(json!({
@@ -692,21 +794,24 @@ fn base_stack_for(session: &Session, base: Option<&Lockfile>) -> Result<crate::s
 // --------------------------------------------------------------------------- //
 
 /// The one-sided sign test: how likely `wins` or more wins in `wins + losses` tasks that
-/// differ would be if neither side were better.
+/// differ would be if neither side were better. Computed in log-space so large sample
+/// sizes (`wins + losses >= 1024`) never overflow `f64` to `NaN`.
 pub fn sign_test(wins: usize, losses: usize) -> f64 {
     let n = wins + losses;
-    if n == 0 {
+    if n == 0 || wins == 0 {
         return 1.0;
     }
+    let mut log_p = -(n as f64) * std::f64::consts::LN_2;
     let mut p = 0.0;
-    let mut c = 1.0f64; // C(n, 0)
     for k in 0..=n {
         if k >= wins {
-            p += c;
+            p += log_p.exp();
         }
-        c = c * (n - k) as f64 / (k + 1) as f64;
+        if k < n {
+            log_p += ((n - k) as f64).ln() - ((k + 1) as f64).ln();
+        }
     }
-    p / 2f64.powi(n as i32)
+    p.clamp(0.0, 1.0)
 }
 
 /// Text from the eval pack that an edit mustn't copy: task ids, the literal strings graders
@@ -1045,6 +1150,84 @@ mod tests {
         assert!((sign_test(0, 0) - 1.0).abs() < 1e-12);
         assert!((sign_test(1, 1) - 0.75).abs() < 1e-12);
         assert!(sign_test(9, 1) < 0.05 && sign_test(2, 0) > 0.05);
+        // large n >= 1024 must never overflow to NaN
+        let balanced = sign_test(600, 600);
+        assert!(balanced.is_finite() && (0.49..=0.55).contains(&balanced), "{balanced}");
+        let extreme = sign_test(1024, 0);
+        assert!(extreme.is_finite() && (0.0..1e-100).contains(&extreme), "{extreme}");
+        let huge = sign_test(2000, 0);
+        assert!(huge.is_finite() && huge == 0.0, "{huge}");
+        let sig = sign_test(1050, 950);
+        assert!(sig.is_finite() && sig > 0.0 && sig < 0.05, "{sig}");
+        assert_eq!(sign_test(0, 2000), 1.0);
+    }
+
+    #[test]
+    fn optimizer_trust_executables_cover_command_python_and_harness2_python() {
+        let m = crate::manifest::Manifest::from_str(
+            "[optimizers.harness2]\noptions = { python = \"/opt/h2/bin/python\" }\n\
+             [optimizers.ace]\ncommand = [\"ace\", \"-v\"]\n\
+             [optimizers.gepa]\npython = \"hlock_gepa:Gepa\"\n",
+        )
+        .unwrap();
+        let plain = crate::manifest::Manifest::from_str("").unwrap();
+        assert!(Optimizer::resolve(&plain, "hlock").unwrap().trust_executable().is_none());
+        assert!(Optimizer::resolve(&plain, "harness2").unwrap().trust_executable().is_none());
+        let h2 = Optimizer::resolve(&m, "harness2").unwrap();
+        let ace = Optimizer::resolve(&m, "ace").unwrap();
+        let gepa = Optimizer::resolve(&m, "gepa").unwrap();
+        let d = tmp("opt-trust");
+        let ctx = crate::profiles::Ctx { home: d.join("home"), cwd: d.clone(), env: BTreeMap::new(), path: vec![] };
+        for opt in [&h2, &ace, &gepa] {
+            let exe = opt.trust_executable().expect("project optimizer must produce a trust executable");
+            assert!(crate::trust::require_approved(&exe, &ctx).is_err());
+            let mut store = crate::trust::TrustStore::load(&ctx).unwrap();
+            store.approve([&exe]);
+            store.save(&ctx).unwrap();
+            assert!(crate::trust::require_approved(&exe, &ctx).is_ok());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn concurrent_session_updates_do_not_lose_budget() {
+        let d = tmp("session-race");
+        let s = Session { id: "s1".into(), ..Default::default() };
+        s.save(&d).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = d.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        Session::update(&dir, |sess| {
+                            sess.used.rollouts += 1;
+                            sess.used.usd += 0.1;
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_s = Session::load(&d).unwrap();
+        assert_eq!(final_s.used.rollouts, 80);
+        assert!((final_s.used.usd - 8.0).abs() < 1e-9, "{}", final_s.used.usd);
+        assert!(!d.join(".session.lock").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn components_in_refuses_symlinks() {
+        let d = tmp("comp-symlink");
+        std::fs::create_dir_all(d.join("subagents")).unwrap();
+        std::fs::write(d.join("secret.md"), "SECRET").unwrap();
+        std::os::unix::fs::symlink(d.join("secret.md"), d.join("subagents/leak.md")).unwrap();
+        assert!(components_in(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

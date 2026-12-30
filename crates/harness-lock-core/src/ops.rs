@@ -225,7 +225,8 @@ pub fn upgrade(manifest: Manifest, spec: &UpgradeSpec) -> Result<UpgradeOutcome>
         derived.deciders.insert(use_.to_string(), spec);
     }
 
-    let mut resolver = Resolver::new(derived, &spec.workdir);
+    let backend = crate::worker::Backend::resolve(&derived, None)?;
+    let mut resolver = Resolver::with_backend(derived, &spec.workdir, backend);
     let new_lock = resolver.resolve_lock()?;
     new_lock.save(&lock_path)?;
 
@@ -544,7 +545,7 @@ fn optimize_stage(
     // hlock's copy of the candidate: the optimizer's directory isn't trusted to stay put
     let candidate = dir.join("final");
     let _ = std::fs::remove_dir_all(&candidate);
-    for sub in ["instructions", "skills"] {
+    for sub in ["instructions", "skills", "subagents", "scripts", "middleware"] {
         if cand_src.join(sub).is_dir() {
             crate::fsutil::copy_tree(&cand_src.join(sub), &candidate.join(sub))?;
         }
@@ -905,6 +906,7 @@ pub fn tune(manifest: Manifest, spec: &TuneSpec) -> Result<TuneOutcome> {
         // what searches (the optimizer) and where (the backend, when it hosts searches, else
         // hlock's local worker; the trials run on the backend either way)
         let optimizer = crate::optimize::Optimizer::resolve(&manifest, &tcfg.optimizer)?;
+        optimizer.require_trusted()?;
         let host: Option<crate::worker::Worker>;
         let found = match runs("harness.optimize")? {
             Ok(w) => Ok(w),
@@ -1490,5 +1492,32 @@ fn parse_synthetic(data: &str) -> usize {
         None => 0,
         Some("") => 1,
         Some(rest) => rest.strip_prefix(':').and_then(|n| n.trim().parse().ok()).unwrap_or(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_resolves_manifest_backend_instead_of_hardcoding_offline() {
+        let d = std::env::temp_dir().join(format!("hlock-ops-unit-backend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pack/t1")).unwrap();
+        std::fs::write(d.join("pack/t1/prompt.md"), "Write out.txt").unwrap();
+        std::fs::write(
+            d.join("pack/pack.toml"),
+            "[pack]\nname = \"t/p\"\nversion = \"0.1.0\"\ndomain = \"demo\"\n[[task]]\nid = \"t1\"\nprompt = \"t1/prompt.md\"\nexpected = { artifacts = [\"out.txt\"] }\n",
+        )
+        .unwrap();
+        let mut m = Manifest::from_str(
+            "[project]\nname = \"u\"\n[evals]\nseeds = 1\n[candidates.llm.planner]\nany_of = [\"reference:qwen-7b\"]\n[candidates]\nharness = [\"reference\"]\n[backend]\ntarget = \"../bad\"\n",
+        )
+        .unwrap();
+        m.evals.insert("packs".into(), serde_json::json!([d.join("pack").to_string_lossy().to_string()]));
+        let up = UpgradeSpec { apply: true, workdir: d.join(".hlock"), lock: Some(d.join("harness.lock")), ..Default::default() };
+        let err = upgrade(m, &up).unwrap_err().to_string();
+        assert!(err.contains("isn't a valid name"), "upgrade must resolve manifest backend: {err}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

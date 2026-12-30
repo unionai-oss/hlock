@@ -519,9 +519,12 @@ impl Resolver {
             w.preflight(&via_worker)?;
         }
         // stacks the project's policy denies (a provider, a model, a harness) aren't measured
+        // when enforcement is "block"; "warn" notes them and keeps them; "off" skips the check
         let policy = crate::policy::Policy::for_dir(&self.manifest.root())?;
         let mut dropped: Vec<String> = Vec::new();
-        if !policy.is_empty() {
+        if !policy.is_empty() && policy.enforcement != "off" {
+            let block = policy.blocks();
+            let mut warned: Vec<String> = Vec::new();
             stacks.retain(|s| {
                 let mut v: Vec<crate::policy::Violation> = s.llm.values().filter_map(|spec| spec.split_once(':')).flat_map(|(p, m)| policy.check_model(p, m)).collect();
                 v.extend(s.deciders.values().filter_map(|spec| spec.split('@').next()?.split_once(':')).flat_map(|(p, m)| policy.check_model(p, m)));
@@ -529,13 +532,20 @@ impl Resolver {
                     v.extend(policy.check_harness(&s.harness, None).into_iter().filter(|x| !x.message.contains("version isn't known")));
                 }
                 if let Some(first) = v.first() {
-                    dropped.push(format!("{}: {}", s.label(), first.message));
-                    return false;
+                    if block {
+                        dropped.push(format!("{}: {}", s.label(), first.message));
+                        return false;
+                    } else {
+                        warned.push(format!("{}: {}", s.label(), first.message));
+                    }
                 }
                 true
             });
             for d in &dropped {
                 self.note(format!("policy dropped {d}"));
+            }
+            for w in &warned {
+                self.note(format!("policy warning: {w}"));
             }
             if stacks.is_empty() {
                 return Err(Error::Tuning(format!("the project's policy denies every candidate stack ({} dropped)", dropped.len())));
@@ -785,7 +795,7 @@ impl Resolver {
             skill: s.skills.iter().map(|sk| Skill { name: sk.clone(), origin: "first-party".into(), editable: true, evidence_digest: Some(String::new()), ..Default::default() }).collect(),
             instructions: s.instructions.iter().map(|i| Instructions { name: i.clone(), scope: "project".into(), ..Default::default() }).collect(),
             policy: Policy {
-                retries: 1,
+                retries: if self.manifest.candidates.policy.contains_key("retries") { s.retries } else { 1 },
                 max_steps: 40,
                 human_approval: "never".into(),
                 sandbox: self.manifest.sandbox_spec()?.map(|s| s.to_map()).unwrap_or_default(),
@@ -1055,4 +1065,65 @@ fn policy_axis_float(policy: &BTreeMap<String, Vec<serde_json::Value>>, key: &st
         .get(key)
         .and_then(|v| v.first())
         .and_then(serde_json::Value::as_f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(tag: &str, policy_toml: Option<&str>, retries: Option<u32>) -> (PathBuf, Manifest) {
+        let d = std::env::temp_dir().join(format!("hlock-resolver-unit-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pack/t1")).unwrap();
+        std::fs::write(d.join("pack/t1/prompt.md"), "Write out.txt").unwrap();
+        std::fs::write(
+            d.join("pack/pack.toml"),
+            "[pack]\nname = \"t/p\"\nversion = \"0.1.0\"\ndomain = \"demo\"\n[[task]]\nid = \"t1\"\nprompt = \"t1/prompt.md\"\nexpected = { artifacts = [\"out.txt\"] }\n",
+        )
+        .unwrap();
+        if let Some(p) = policy_toml {
+            std::fs::write(d.join(crate::policy::POLICY_FILE), p).unwrap();
+        }
+        let mut toml = String::from(
+            "[project]\nname = \"t\"\n[evals]\nseeds = 1\n[candidates.llm.planner]\nany_of = [\"reference:qwen-32b\"]\n[candidates]\nharness = [\"reference\"]\n[backend]\ntarget = \"offline\"\n",
+        );
+        if let Some(r) = retries {
+            toml.push_str(&format!("[candidates.policy]\nretries = [{r}]\n"));
+        }
+        let mut m = Manifest::from_str(&toml).unwrap();
+        m.source_path = Some(d.join("harness.toml"));
+        m.evals.insert("packs".into(), json!([d.join("pack").to_string_lossy().to_string()]));
+        (d, m)
+    }
+
+    #[test]
+    fn policy_off_and_warn_do_not_drop_stacks() {
+        for enforcement in ["off", "warn"] {
+            let (d, m) = setup(
+                enforcement,
+                Some(&format!("enforcement = \"{enforcement}\"\n[models]\ndeny = [\"reference:*\"]\n")),
+                None,
+            );
+            let mut r = Resolver::new(m, d.join(".hlock"));
+            let search = r.prepare_search().unwrap();
+            assert_eq!(search.stacks.len(), 1, "enforcement={enforcement} must not drop stacks");
+            assert!(search.dropped.is_empty());
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let (d, m) = setup("block", Some("enforcement = \"block\"\n[models]\ndeny = [\"reference:*\"]\n"), None);
+        let mut r = Resolver::new(m, d.join(".hlock"));
+        assert!(r.prepare_search().err().expect("policy block should reject stack").to_string().contains("policy denies every candidate stack"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn build_resolve_honors_configured_policy_retries() {
+        for (cfg, want) in [(Some(3), 3), (Some(0), 0), (None, 1)] {
+            let (d, m) = setup(&format!("retries-{want}"), None, cfg);
+            let mut r = Resolver::new(m, d.join(".hlock"));
+            let lock = r.resolve_lock().unwrap();
+            assert_eq!(lock.policy.retries, want, "cfg={cfg:?}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }

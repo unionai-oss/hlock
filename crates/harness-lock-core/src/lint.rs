@@ -293,6 +293,14 @@ fn sentence(s: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// Lint `text`, named `file`, against the rules for `model`.
 pub fn lint_text(text: &str, file: &str, model: Option<&str>) -> Vec<LintFinding> {
     let lines = split_lines(text);
@@ -339,9 +347,17 @@ pub fn lint_text(text: &str, file: &str, model: Option<&str>) -> Vec<LintFinding
                 let (lo, li) = block.lines.iter().rev().find(|(o, _)| *o <= off).copied().unwrap_or((0, block.lines[0].1));
                 (li, lines[li].start + (off - lo))
             };
-            let (l0, b0) = at(from);
-            let (l1, b1) = at(to.max(from + 1) - 1);
-            let b1 = b1 + text[b1..].chars().next().map(char::len_utf8).unwrap_or(0);
+            let (l0, raw_b0) = at(from);
+            let b0 = floor_char_boundary(text, raw_b0).max(lines[l0].start);
+            let last_off = floor_char_boundary(s, to.saturating_sub(1).max(from));
+            let (l1, raw_b1) = at(last_off);
+            let b1 = if to <= from {
+                b0
+            } else {
+                let ch_start = floor_char_boundary(text, raw_b1).max(lines[l1].start);
+                let ch_end = ch_start + text[ch_start..lines[l1].end].chars().next().map(char::len_utf8).unwrap_or(0);
+                ch_end.min(lines[l1].end).max(b0)
+            };
             let col = |li: usize, b: usize| text[lines[li].start..b].chars().count() + 1;
             out.push(LintFinding {
                 rule: c.rule.id.clone(),
@@ -582,5 +598,30 @@ mod tests {
     fn a_line_another_rule_names_isnt_also_an_absolute() {
         assert_eq!(ids("Never retry a failed command.", "claude-fable-5-2"), ["stale-caution"]);
         assert_eq!(ids("Never retry a failed command.", "claude-opus-5-5"), ["unscoped-absolute"]);
+    }
+
+    #[test]
+    fn multibyte_utf8_at_span_boundaries_does_not_panic() {
+        let cases = [
+            "Never touch café",
+            "Never say \u{201C}hello\u{201D}",
+            "Never say \u{201C}—\u{201D}",
+            "Never end with \u{201D}",
+            "Never wait…",
+            "Never modify 東京",
+            "Never deploy 🚀",
+            "- Never push to café\n- Never ship 東京\u{201D}\n- Never wait…\n- Never break —\n- Never deploy 🚀\n",
+        ];
+        for text in cases {
+            let findings = lint_text(text, "AGENTS.md", Some("all"));
+            assert!(!findings.is_empty(), "expected findings for {text:?}");
+            for f in &findings {
+                assert!(text.is_char_boundary(f.start), "start {} not char boundary in {text:?}", f.start);
+                assert!(text.is_char_boundary(f.end), "end {} not char boundary in {text:?}", f.end);
+                assert!(!text[f.start..f.end].is_empty());
+            }
+        }
+        // em-dash is excluded by unscoped-absolute's `unless`, and must not panic either
+        assert!(lint_text("Never use —", "AGENTS.md", Some("all")).is_empty());
     }
 }

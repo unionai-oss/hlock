@@ -435,7 +435,8 @@ pub fn localize(source: &Lockfile, source_path: &Path, reg: &Registry, ctx: &Ctx
 
     // decision model on an API provider → the small local model
     if source.decision.kind.starts_with("llm") {
-        let api = source.decision.model.as_deref().map(|m| !m.starts_with(&runtime.id)).unwrap_or(true);
+        let prefix = format!("{}:", runtime.id);
+        let api = source.decision.model.as_deref().map(|m| !m.starts_with(&prefix)).unwrap_or(true);
         if api {
             if let Some(s) = &small {
                 replaced.push(format!("decision {} → llm:{}:{}", source.decision.model.as_deref().unwrap_or(&source.decision.kind), runtime.id, s.id));
@@ -606,5 +607,28 @@ mod tests {
         assert!(ollama.catalog.iter().any(|m| m.tier == 3) && ollama.catalog.iter().any(|m| m.roles.iter().any(|x| x == "decision")));
         assert!(r.harness("opencode").unwrap().local_provider.len() == 1 && r.harness("pi").unwrap().local_provider.len() == 2);
         assert!(is_local_harness(r.harness("opencode").unwrap()) && !is_local_harness(r.harness("claude-code").unwrap()));
+    }
+
+    #[test]
+    fn decision_model_prefix_check_requires_colon_delimiter() {
+        let d = std::env::temp_dir().join(format!("hlock-localize-decision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("proj")).unwrap();
+        let ctx = Ctx { home: d.join("home"), cwd: d.join("proj"), env: BTreeMap::new(), path: vec![] };
+        let reg = Registry::builtin();
+        let opts = LocalizeOptions { runtime: Some("ollama".into()), memory_gb: Some(64.0), workdir: d.join("work"), ..Default::default() };
+
+        let mut source = Lockfile {
+            harness: Harness { name: "opencode".into(), ..Default::default() },
+            decision: crate::lockfile::Decision { kind: "llm".into(), model: Some("ollamacloud:gpt-5".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let o = localize(&source, &ctx.cwd.join("harness.lock"), &reg, &ctx, &opts).unwrap();
+        assert!(o.lock.decision.model.as_deref().is_some_and(|m| m.starts_with("ollama:")), "{:?}", o.lock.decision.model);
+
+        source.decision.model = Some("ollama:qwen3:4b".into());
+        let o2 = localize(&source, &ctx.cwd.join("harness.lock"), &reg, &ctx, &opts).unwrap();
+        assert_eq!(o2.lock.decision.model.as_deref(), Some("ollama:qwen3:4b"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

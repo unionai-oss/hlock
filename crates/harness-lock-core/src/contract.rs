@@ -107,6 +107,40 @@ pub fn mcp_config(tools: &[Tool], ctx: &Ctx) -> Value {
     json!({ "mcpServers": servers })
 }
 
+/// Copy a regular file into the workspace without following symlinks at `src` or `dest`.
+fn copy_regular_file(src: &Path, dest: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(Error::Profile(format!(
+            "refusing to copy {}: symlinks and non-regular files aren't allowed",
+            src.display()
+        )));
+    }
+    let bytes = fsutil::read_regular(src, MAX_RESULT_FILE)?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    fsutil::clear_symlink(dest)?;
+    fsutil::write_atomic(dest, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o111 != 0 {
+            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+struct CleanupFile(PathBuf);
+
+impl Drop for CleanupFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Build the invocation for a code harness. `model` is `provider:model`; when
 /// `None` it comes from the lock's first LLM role.
 pub fn invocation(
@@ -166,42 +200,50 @@ pub fn invocation(
         let lock_dir = lock_path.and_then(Path::parent).map(|d| if d.is_absolute() { d.to_path_buf() } else { ctx.cwd.join(d) }).unwrap_or_else(|| ctx.cwd.clone());
         let mut skills: Vec<(String, PathBuf)> = Vec::new();
         for s in &l.skill {
-            let Some(dir) = s.vendored.as_ref().map(|v| lock_dir.join(v)).or_else(|| s.path.as_ref().map(|p| ctx.expand(p, None))) else { continue };
+            if !s.enabled {
+                continue;
+            }
+            let Some(dir) = (match &s.vendored {
+                Some(v) => fsutil::safe_rel(v).then(|| lock_dir.join(v)),
+                None => s.path.as_ref().map(|p| ctx.expand(p, None)),
+            }) else { continue };
             if dir.join("SKILL.md").is_file() {
                 fsutil::check_plain_name("skill name", &s.name)?;
                 skills.push((s.name.clone(), dir));
             }
         }
         // the lock's instruction files that have a copy next to it (a tune candidate's)
-        let instructions: Vec<(&str, PathBuf)> = l.instructions.iter().filter_map(|i| i.vendored.as_ref().filter(|v| fsutil::safe_rel(v) && fsutil::safe_rel(&i.name)).map(|v| (i.name.as_str(), lock_dir.join(v)))).filter(|(_, p)| p.is_file()).collect();
+        let instructions: Vec<(&str, PathBuf)> = l.instructions.iter().filter_map(|i| i.vendored.as_ref().filter(|v| fsutil::safe_rel(v) && fsutil::safe_rel(&i.name)).map(|v| (i.name.as_str(), lock_dir.join(v)))).filter(|(_, p)| std::fs::symlink_metadata(p).is_ok()).collect();
         if !instructions.is_empty() {
             let dir = hl.join("instructions");
+            fsutil::clear_symlink(&dir)?;
             let _ = std::fs::remove_dir_all(&dir);
             for (name, src) in instructions {
                 let dest = dir.join(name);
-                std::fs::create_dir_all(dest.parent().unwrap_or(&dir))?;
-                std::fs::copy(&src, &dest)?;
+                copy_regular_file(&src, &dest)?;
             }
             env.insert("HLOCK_INSTRUCTIONS_DIR".into(), dir.to_string_lossy().into_owned());
         }
         // and its subagents, scripts and middleware, one directory each
         for (env_var, sub, items) in [("HLOCK_SUBAGENTS_DIR", "subagents", &l.subagent), ("HLOCK_SCRIPTS_DIR", "scripts", &l.script), ("HLOCK_MIDDLEWARE_DIR", "middleware", &l.middleware)] {
-            let files: Vec<PathBuf> = items.iter().filter_map(|c| c.vendored.as_ref().filter(|v| fsutil::safe_rel(v)).map(|v| lock_dir.join(v))).filter(|p| p.is_file()).collect();
+            let files: Vec<PathBuf> = items.iter().filter_map(|c| c.vendored.as_ref().filter(|v| fsutil::safe_rel(v)).map(|v| lock_dir.join(v))).filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
             if files.is_empty() {
                 continue;
             }
             let dir = hl.join(sub);
+            fsutil::clear_symlink(&dir)?;
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir)?;
             for f in files {
                 if let Some(name) = f.file_name() {
-                    std::fs::copy(&f, dir.join(name))?;
+                    copy_regular_file(&f, &dir.join(name))?;
                 }
             }
             env.insert(env_var.into(), dir.to_string_lossy().into_owned());
         }
         if !skills.is_empty() {
             let dir = hl.join("skills");
+            fsutil::clear_symlink(&dir)?;
             let _ = std::fs::remove_dir_all(&dir);
             for (name, src) in skills {
                 fsutil::copy_tree(&src, &dir.join(name))?;
@@ -213,7 +255,9 @@ pub fn invocation(
     let vars = [("prompt", prompt), ("model", model.as_str()), ("workspace", &*workspace.to_string_lossy())];
     let argv: Vec<String> = if let Some(ep) = &profile.run.entrypoint {
         let py = python_for(profile.run.python.as_deref(), ctx).ok_or_else(|| Error::Profile("no Python interpreter found (set HL_PYTHON)".into()))?;
-        // the project directory must be importable
+        // the project directory must be importable; pass HLOCK_PROJECT_DIR as well so
+        // entry_shim.py can add it to sys.path even when a sandbox strips PYTHONPATH
+        env.insert("HLOCK_PROJECT_DIR".into(), ctx.cwd.to_string_lossy().into_owned());
         let pp = match ctx.var("PYTHONPATH") {
             Some(old) => format!("{}{}{old}", ctx.cwd.display(), if cfg!(windows) { ";" } else { ":" }),
             None => ctx.cwd.to_string_lossy().into_owned(),
@@ -240,6 +284,12 @@ pub fn run(inv: &Invocation, ctx: &Ctx, timeout: Duration) -> Result<RunResult> 
 /// [`run`], inside `sandbox` when there is one: the harness sees its workspace, the
 /// project read-only, its own variables and the model credentials, and nothing else.
 pub fn run_in(inv: &Invocation, ctx: &Ctx, timeout: Duration, sandbox: Option<&crate::sandbox::Sandbox>) -> Result<RunResult> {
+    let mcp_path = if inv.cwd.is_absolute() {
+        inv.cwd.join(".hlock").join("mcp.json")
+    } else {
+        ctx.cwd.join(&inv.cwd).join(".hlock").join("mcp.json")
+    };
+    let _mcp_cleanup = CleanupFile(mcp_path);
     let start = Instant::now();
     let Some((prog, args)) = inv.argv.split_first() else {
         return Err(Error::Profile("the harness invocation has no command".into()));
@@ -420,16 +470,45 @@ mod tests {
         let d = tmp("inv");
         std::fs::create_dir_all(d.join("skill")).unwrap();
         std::fs::write(d.join("skill/SKILL.md"), "x").unwrap();
-        let ctx = Ctx { env: [("HLOCK_SECRET_T".to_string(), "s3".to_string())].into(), ..Ctx::at(&d) };
+        let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let ctx = Ctx { env: [("HLOCK_SECRET_T".to_string(), "s3".to_string()), ("PATH".to_string(), path_env)].into(), ..Ctx::at(&d) };
         let profile = HarnessProfile { id: "h".into(), run: crate::profiles::RunSpec { command: vec!["true".into()], ..Default::default() }, ..Default::default() };
         let tool = Tool { name: "gh".into(), kind: "mcp".into(), command: Some("npx".into()), env: [("T".to_string(), "${HLOCK_SECRET_T}".to_string())].into(), ..Default::default() };
-        let skill = |name: &str| crate::lockfile::Skill { name: name.into(), path: Some(d.join("skill").to_string_lossy().into_owned()), ..Default::default() };
+        let skill = |name: &str| crate::lockfile::Skill { name: name.into(), path: Some(d.join("skill").to_string_lossy().into_owned()), enabled: true, ..Default::default() };
         let mut lock = Lockfile { tool: vec![tool], skill: vec![skill("ok")], ..Default::default() };
         let ws = d.join("ws");
         let i = invocation(&profile, Some(&lock), None, None, "hi", &ws, 0, &ctx).unwrap();
         let mcp = PathBuf::from(&i.env["HLOCK_MCP_CONFIG"]);
         assert_eq!(std::fs::metadata(&mcp).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(ws.join(".hlock/skills/ok/SKILL.md").is_file());
+        // run_in cleans up workspace/.hlock/mcp.json when it finishes
+        run(&i, &ctx, Duration::from_secs(10)).unwrap();
+        assert!(!mcp.exists(), "mcp.json should be removed after run_in finishes");
+        // disabled skills are skipped
+        let mut disabled = skill("off");
+        disabled.enabled = false;
+        lock.skill = vec![disabled];
+        let ws2 = d.join("ws2");
+        let i2 = invocation(&profile, Some(&lock), None, None, "hi", &ws2, 0, &ctx).unwrap();
+        assert!(!i2.env.contains_key("HLOCK_SKILLS_DIR"));
+        assert!(!ws2.join(".hlock/skills/off").exists());
+        // symlinked vendored instruction / script files are rejected instead of dereferenced
+        std::fs::write(d.join("secret.txt"), "top-secret").unwrap();
+        std::fs::create_dir_all(d.join("vendor")).unwrap();
+        std::os::unix::fs::symlink(d.join("secret.txt"), d.join("vendor/AGENTS.md")).unwrap();
+        let sym_lock = Lockfile {
+            instructions: vec![crate::lockfile::Instructions {
+                name: "AGENTS.md".into(),
+                scope: "project".into(),
+                vendored: Some("vendor/AGENTS.md".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err_msg = invocation(&profile, Some(&sym_lock), Some(&d.join("harness.lock")), None, "hi", &d.join("ws3"), 0, &ctx)
+            .unwrap_err()
+            .to_string();
+        assert!(err_msg.contains("symlinks"), "{err_msg}");
         lock.skill = vec![skill("../../escape")];
         assert!(invocation(&profile, Some(&lock), None, None, "hi", &ws, 0, &ctx).unwrap_err().to_string().contains("plain name"));
         let _ = std::fs::remove_dir_all(&d);
