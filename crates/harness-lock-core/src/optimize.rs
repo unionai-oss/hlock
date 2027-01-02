@@ -416,7 +416,7 @@ pub fn validate(seed: &Path, spec: &BundleSpec, candidate: &Path) -> Result<Vec<
     let (old, new) = (components_in(seed)?, components_in(candidate)?);
     let by_id: BTreeMap<&str, &Component> = spec.components.iter().map(|c| (c.id.as_str(), c)).collect();
     let mut changes = Vec::new();
-    for id in old.keys().filter(|id| !new.contains_key(*id)) {
+    if let Some(id) = old.keys().find(|id| !new.contains_key(*id)) {
         return Err(err(format!("the candidate removes {id}; removing a component isn't supported")));
     }
     for (id, files) in &new {

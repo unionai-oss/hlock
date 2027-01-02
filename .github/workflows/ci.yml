@@ -98,8 +98,14 @@ jobs:
       - name: Audit Rust dependencies
         run: |
           cargo install --locked cargo-audit
-          cargo audit
+          # Upstream optional `flyte 0.1` pins `object_store 0.11` (`quick-xml 0.37`) and `pyo3 0.24`;
+          # hlock does not call PyCFunction::new_closure or PyList/PyTuple::nth.
+          cargo audit \
+            --ignore RUSTSEC-2026-0176 \
+            --ignore RUSTSEC-2026-0177 \
+            --ignore RUSTSEC-2026-0194 \
+            --ignore RUSTSEC-2026-0195
       - name: Audit Python dependencies
         run: |
           uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.txt
-          uvx pip-audit -r /tmp/requirements.txt
+          uv tool run pip-audit -r /tmp/requirements.txt

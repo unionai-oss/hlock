@@ -333,7 +333,7 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
         }
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
-            let name = f.name().to_string();
+            let name = f.name().map_err(|e| bad(e.to_string()))?.into_owned();
             if f.is_dir() {
                 let dir = name.trim_start_matches("./").trim_end_matches('/');
                 if !safe_rel(dir) {
