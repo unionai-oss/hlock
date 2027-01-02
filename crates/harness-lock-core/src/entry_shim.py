@@ -40,6 +40,14 @@ class RunContext:
     """A ``{"mcpServers": …}`` file for the locked MCP servers."""
     skills_dir: Path | None = None
     """A directory holding the locked skills."""
+    instructions_dir: Path | None = None
+    """A directory holding the locked instruction files."""
+    subagents_dir: Path | None = None
+    """A directory holding the locked subagents."""
+    scripts_dir: Path | None = None
+    """A directory holding the locked helper scripts."""
+    middleware_dir: Path | None = None
+    """A directory holding the locked middleware files."""
     lock: Path | None = None
     """The lockfile this run came from."""
     seed: int = 0
@@ -64,7 +72,8 @@ class RunContext:
         try:
             r = subprocess.run(
                 [os.environ.get("HLOCK_BIN", "hlock"), "decide", "hook", use, "--format", "plugin",
-                 "--lock", lock, "--input", json.dumps({"event": event, **payload})],
+                 "--lock", lock],
+                input=json.dumps({"event": event, **payload}),
                 capture_output=True, text=True, timeout=30,
             )
             return json.loads(r.stdout) if r.stdout.strip() else {}
@@ -91,6 +100,10 @@ class RunContext:
             workspace=path("HLOCK_WORKSPACE") or Path.cwd(),
             mcp_config=path("HLOCK_MCP_CONFIG"),
             skills_dir=path("HLOCK_SKILLS_DIR"),
+            instructions_dir=path("HLOCK_INSTRUCTIONS_DIR"),
+            subagents_dir=path("HLOCK_SUBAGENTS_DIR"),
+            scripts_dir=path("HLOCK_SCRIPTS_DIR"),
+            middleware_dir=path("HLOCK_MIDDLEWARE_DIR"),
             lock=path("HLOCK_LOCK"),
             seed=int(os.environ.get("HLOCK_SEED", "0") or 0),
             harness=os.environ.get("HLOCK_HARNESS", ""),
@@ -98,6 +111,9 @@ class RunContext:
 
 
 def _load(spec: str):
+    project_dir = os.environ.get("HLOCK_PROJECT_DIR")
+    if project_dir and project_dir not in sys.path:
+        sys.path.insert(0, project_dir)
     module_name, _, attr = spec.partition(":")
     if not attr:
         raise SystemExit(f"entrypoint must look like module:callable, got {spec!r}")

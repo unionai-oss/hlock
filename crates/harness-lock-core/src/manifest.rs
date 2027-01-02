@@ -138,10 +138,12 @@ impl Environment {
     /// package that's an option or several words, a binary without a URL, SHA-256 or
     /// absolute path. The manifest and the lock both check it.
     pub fn check(&self) -> std::result::Result<(), String> {
+        const PKG_SHELL_META: &[char] = &[';', '|', '&', '$', '`', '\'', '"', '\\', '(', ')', '<', '>'];
+        const BIN_SHELL_META: &[char] = &[';', '|', '&', '$', '`', '\'', '"', '\\', '(', ')', '<', '>', '*', '?', '[', ']', '!', '#', '~', '{', '}'];
         for (list, items) in self.lists() {
             for p in items {
-                if p.is_empty() || p.starts_with('-') || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                    return Err(format!("[environment] {list} entry {p:?} must be one package: no spaces, not starting with '-'"));
+                if p.is_empty() || p.starts_with('-') || p.chars().any(|c| c.is_whitespace() || c.is_control() || PKG_SHELL_META.contains(&c)) {
+                    return Err(format!("[environment] {list} entry {p:?} must be one package: no spaces, shell metacharacters, or leading '-'"));
                 }
             }
         }
@@ -156,15 +158,19 @@ impl Environment {
                     return Err(format!("{what} needs `{k}` (each binary has `url`, `sha256` and `path`)"));
                 }
             }
-            if !(b.url.starts_with("https://") || b.url.starts_with("http://")) || b.url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(format!("{what} url {:?} must be an http(s) URL", b.url));
+            if !(b.url.starts_with("https://") || b.url.starts_with("http://")) || b.url.chars().any(|c| c.is_whitespace() || c.is_control() || BIN_SHELL_META.contains(&c)) {
+                return Err(format!("{what} url {:?} must be an http(s) URL without whitespace or shell metacharacters", b.url));
             }
             if !is_sha256_hex(&b.sha256) {
                 return Err(format!("{what} sha256 {:?} must be 64 lowercase hex digits", b.sha256));
             }
             let p = Path::new(&b.path);
-            if !b.path.starts_with('/') || b.path.chars().any(char::is_control) || !p.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_))) || p.file_name().is_none() {
-                return Err(format!("{what} path {:?} must be an absolute file path, with no '..'", b.path));
+            if !b.path.starts_with('/')
+                || b.path.chars().any(|c| c.is_whitespace() || c.is_control() || BIN_SHELL_META.contains(&c))
+                || !p.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)))
+                || p.file_name().is_none()
+            {
+                return Err(format!("{what} path {:?} must be an absolute file path, with no '..', whitespace, or shell metacharacters", b.path));
             }
             if !paths.insert(&b.path) {
                 return Err(format!("{what} is declared twice"));
@@ -1078,6 +1084,48 @@ optional = true
         std::fs::write(&p, bin("https://x/t", "abc", "/t")).unwrap();
         assert!(Manifest::load(&p).unwrap_err().to_string().contains("sha256"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn environment_rejects_shell_metacharacters() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let bin = |url: &str, path: &str| format!("[[environment.binaries]]\nurl = {url:?}\nsha256 = {sha:?}\npath = {path:?}\n");
+        for bad_url in [
+            "https://x/t;id",
+            "https://x/t|sh",
+            "https://x/t$(id)",
+            "https://x/t`id`",
+            "https://x/t'a'",
+            "https://x/t?a=1",
+            "https://x/t#frag",
+            "https://x/t{a}",
+        ] {
+            let e = Manifest::from_str(&bin(bad_url, "/usr/local/bin/t")).unwrap().check_declared().unwrap_err().to_string();
+            assert!(e.contains("shell metacharacters"), "{bad_url}: {e}");
+        }
+        for bad_path in [
+            "/usr/local/bin/my tool",
+            "/usr/local/bin/t;id",
+            "/usr/local/bin/t$(id)",
+            "/usr/local/bin/t'x'",
+            "/usr/local/bin/t*x",
+            "/usr/local/bin/~t",
+        ] {
+            let e = Manifest::from_str(&bin("https://x/t", bad_path)).unwrap().check_declared().unwrap_err().to_string();
+            assert!(e.contains("absolute file path"), "{bad_path}: {e}");
+        }
+        for (list, pkg) in [
+            ("apt", "foo;id"),
+            ("brew", "foo|sh"),
+            ("pip", "pkg$(id)"),
+            ("npm", "pkg`id`"),
+            ("cargo", "pkg&bg"),
+            ("go", "example.com/a>b"),
+        ] {
+            let toml = format!("[environment]\n{list} = [{pkg:?}]\n");
+            let e = Manifest::from_str(&toml).unwrap().check_declared().unwrap_err().to_string();
+            assert!(e.contains("shell metacharacters"), "{list}/{pkg}: {e}");
+        }
     }
 
     const SEEDED: &str = r#"

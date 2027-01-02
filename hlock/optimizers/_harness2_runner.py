@@ -42,7 +42,11 @@ from harness2.substrate.opencode import OpencodeSubstrate
 
 
 def _load(ref: str):
+    if os.environ.get("HLOCK_HARNESS2_ALLOW_SEAMS") != "1":
+        raise RuntimeError(f"refusing to dynamically import {ref!r}: test seams are disabled")
     module, _, attr = ref.partition(":")
+    if not module or not attr:
+        raise ValueError(f"invalid import spec {ref!r}: expected 'module:attr'")
     return getattr(importlib.import_module(module), attr)
 
 
@@ -145,16 +149,44 @@ class HlockAdapter:
 
     def _outputs(self, run_dir: Path) -> list[Path]:
         ws = Path(run_dir) / "workspace"
+        ws_resolved = ws.resolve(strict=False)
         expected = self.tasks_by_id.get(self._task_of(run_dir), {}).get("expected") or []
-        return [ws / e for e in expected]
+        safe: list[Path] = []
+        for e in expected:
+            if not isinstance(e, str) or not e or "\\" in e or "\x00" in e:
+                continue
+            rel = Path(e)
+            if rel.is_absolute() or ".." in rel.parts:
+                continue
+            p = ws / rel
+            cur = ws
+            escaped = False
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    escaped = True
+                    break
+            if escaped:
+                continue
+            try:
+                resolved = p.resolve(strict=False)
+            except OSError:
+                continue
+            if resolved == ws_resolved or not resolved.is_relative_to(ws_resolved):
+                continue
+            safe.append(p)
+        return safe
 
     def _task_of(self, run_dir: Path) -> str:
         # executions/<ns>/<task>/<label>
         return Path(run_dir).parent.name
 
     def delivered(self, run_dir: Path) -> bool:
+        expected = self.tasks_by_id.get(self._task_of(run_dir), {}).get("expected") or []
+        if not expected:
+            return (Path(run_dir) / "workspace").is_dir()
         outs = self._outputs(run_dir)
-        return all(p.is_file() for p in outs) if outs else (Path(run_dir) / "workspace").is_dir()
+        return len(outs) == len(expected) and all(p.is_file() and not p.is_symlink() for p in outs)
 
     def trajectory(self, run_dir: Path, *, obs_trunc: int) -> str:
         stream = Path(run_dir) / "stream.jsonl"
@@ -165,7 +197,7 @@ class HlockAdapter:
         return self.substrate.read_trajectory(stream, obs_trunc=obs_trunc, max_chars=2_000_000)
 
     def deliverable_files(self, run_dir: Path) -> dict[str, str]:
-        return {p.name: p.read_text(errors="replace") for p in self._outputs(run_dir) if p.is_file()}
+        return {p.name: p.read_text(errors="replace") for p in self._outputs(run_dir) if p.is_file() and not p.is_symlink()}
 
     def deliverable_text(self, run_dir: Path) -> str:
         return "\n\n".join(self.deliverable_files(run_dir).values())

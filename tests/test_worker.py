@@ -229,6 +229,10 @@ python = "legacy_backend:Legacy"
 
     import hlock
 
+    monkeypatch.setenv("HLOCK_HOME", str(tmp_path / "hlock-home"))
+    with pytest.raises(hlock.AuditError, match="untrusted backend"):
+        hlock.tune(backend="legacy", depth="prompt", data="synthetic:2", max_trials=2)
+    assert hlock.trust_approve(manifest=str(tmp_path / "harness.toml")) >= 1
     report = json.loads(hlock.tune(backend="legacy", depth="prompt", data="synthetic:2", max_trials=2))["report"]
     assert not any("prompt.search" in n for n in report["notes"])
     assert any(s["stage"] == "optimize" and s["ran"] for s in report["stages"]), report["stages"]

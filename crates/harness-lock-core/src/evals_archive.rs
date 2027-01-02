@@ -22,6 +22,8 @@ pub const MAX_ENTRIES: usize = 5000;
 pub const MAX_ARCHIVE: usize = 32 << 20;
 /// The most an evals archive may unpack to.
 pub const MAX_UNPACKED: u64 = 256 << 20;
+/// The most decompressed bytes an evals archive's gzip stream may yield (file data + tar headers).
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_UNPACKED + (MAX_ENTRIES as u64) * 4096;
 
 fn err(msg: impl Into<String>) -> Error {
     Error::Registry(msg.into())
@@ -314,41 +316,46 @@ pub fn unpack(bytes: &[u8], dest: &Path, declared: &[String]) -> Result<(Vec<Str
     let mut sizes: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut total = 0u64;
     {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-        for (i, entry) in archive.entries().map_err(|e| bad(e.to_string()))?.enumerate() {
-            if i >= MAX_ENTRIES {
-                return Err(bad(format!("more than {MAX_ENTRIES} entries")));
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes).take(MAX_DECOMPRESSED_BYTES + 1));
+        {
+            for (i, entry) in archive.entries().map_err(|e| bad(e.to_string()))?.enumerate() {
+                if i >= MAX_ENTRIES {
+                    return Err(bad(format!("more than {MAX_ENTRIES} entries")));
+                }
+                let entry = entry.map_err(|e| bad(e.to_string()))?;
+                let path = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| bad("a path that isn't UTF-8".into()))?;
+                let path = path.trim_start_matches("./").to_string();
+                match entry.header().entry_type() {
+                    tar::EntryType::Directory => continue,
+                    tar::EntryType::Regular | tar::EntryType::Continuous => {}
+                    t => return Err(bad(format!("{path:?} is a {t:?}, not a regular file"))),
+                }
+                let mode = entry.header().mode().unwrap_or(0) & 0o7777;
+                if mode != 0o644 && mode != 0o755 {
+                    return Err(bad(format!("{path:?} has mode {mode:o} (only 644 and 755)")));
+                }
+                if path.starts_with('/') || !crate::fsutil::safe_rel(&path) {
+                    return Err(bad(format!("{path:?} is outside the archive")));
+                }
+                if let Some(why) = path_problem(&path) {
+                    return Err(bad(format!("{path:?} has {why}")));
+                }
+                // the size the body is read with (a PAX `size` overrides the ustar one), which
+                // must be the header's, so the limit counts what's actually written
+                let size = entry.size();
+                if entry.header().size().ok() != Some(size) {
+                    return Err(bad(format!("{path:?} has a size that differs from its header's")));
+                }
+                total = total.checked_add(size).ok_or_else(|| bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)))?;
+                if total > MAX_UNPACKED {
+                    return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+                }
+                sizes.insert(path.clone(), size);
+                list.push((path, mode == 0o755));
             }
-            let entry = entry.map_err(|e| bad(e.to_string()))?;
-            let path = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| bad("a path that isn't UTF-8".into()))?;
-            let path = path.trim_start_matches("./").to_string();
-            match entry.header().entry_type() {
-                tar::EntryType::Directory => continue,
-                tar::EntryType::Regular | tar::EntryType::Continuous => {}
-                t => return Err(bad(format!("{path:?} is a {t:?}, not a regular file"))),
-            }
-            let mode = entry.header().mode().unwrap_or(0) & 0o7777;
-            if mode != 0o644 && mode != 0o755 {
-                return Err(bad(format!("{path:?} has mode {mode:o} (only 644 and 755)")));
-            }
-            if path.starts_with('/') || !crate::fsutil::safe_rel(&path) {
-                return Err(bad(format!("{path:?} is outside the archive")));
-            }
-            if let Some(why) = path_problem(&path) {
-                return Err(bad(format!("{path:?} has {why}")));
-            }
-            // the size the body is read with (a PAX `size` overrides the ustar one), which
-            // must be the header's, so the limit counts what's actually written
-            let size = entry.size();
-            if entry.header().size().ok() != Some(size) {
-                return Err(bad(format!("{path:?} has a size that differs from its header's")));
-            }
-            total += size;
-            if total > MAX_UNPACKED {
-                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
-            }
-            sizes.insert(path.clone(), size);
-            list.push((path, mode == 0o755));
+        }
+        if archive.into_inner().limit() == 0 {
+            return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
         }
     }
     let mut lower = std::collections::BTreeSet::new();
@@ -374,29 +381,50 @@ pub fn unpack(bytes: &[u8], dest: &Path, declared: &[String]) -> Result<(Vec<Str
         return Err(bad(format!("{p:?} isn't inside an eval pack")));
     }
     // second pass: write them
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    for entry in archive.entries().map_err(|e| bad(e.to_string()))? {
-        let mut entry = entry.map_err(|e| bad(e.to_string()))?;
-        if entry.header().entry_type() == tar::EntryType::Directory {
-            continue;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes).take(MAX_DECOMPRESSED_BYTES + 1));
+    let mut written = 0u64;
+    {
+        for (i, entry) in archive.entries().map_err(|e| bad(e.to_string()))?.enumerate() {
+            if i >= MAX_ENTRIES {
+                return Err(bad(format!("more than {MAX_ENTRIES} entries")));
+            }
+            let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+            if entry.header().entry_type() == tar::EntryType::Directory {
+                continue;
+            }
+            let path = String::from_utf8_lossy(&entry.path_bytes()).trim_start_matches("./").to_string();
+            let exec = list.iter().find(|(p, _)| *p == path).is_some_and(|(_, x)| *x);
+            let to = dest.join(&path);
+            crate::fsutil::check_within(&path, dest, &to)?;
+            let size = *sizes.get(&path).ok_or_else(|| bad(format!("{path:?} wasn't in the first read")))?;
+            let remaining = MAX_UNPACKED.saturating_sub(written);
+            if size > remaining {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            let mut buf = Vec::new();
+            entry.by_ref().take(remaining.saturating_add(1)).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
+            let actual = buf.len() as u64;
+            if actual > remaining {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            if actual != size {
+                return Err(bad(format!("{path:?} isn't the size its header says")));
+            }
+            written = written.checked_add(actual).ok_or_else(|| bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)))?;
+            if written > MAX_UNPACKED {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+            }
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| bad(format!("{path}: {e}")))?;
+            f.write_all(&buf).map_err(|e| crate::error::io_at(&to, e))?;
+            drop(f);
+            set_mode(&to, exec)?;
         }
-        let path = String::from_utf8_lossy(&entry.path_bytes()).trim_start_matches("./").to_string();
-        let exec = list.iter().find(|(p, _)| *p == path).is_some_and(|(_, x)| *x);
-        let to = dest.join(&path);
-        crate::fsutil::check_within(&path, dest, &to)?;
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
-        }
-        let size = *sizes.get(&path).ok_or_else(|| bad(format!("{path:?} wasn't in the first read")))?;
-        let mut buf = Vec::new();
-        entry.by_ref().take(size + 1).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
-        if buf.len() as u64 != size {
-            return Err(bad(format!("{path:?} isn't the size its header says")));
-        }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| bad(format!("{path}: {e}")))?;
-        f.write_all(&buf).map_err(|e| crate::error::io_at(&to, e))?;
-        drop(f);
-        set_mode(&to, exec)?;
+    }
+    if archive.into_inner().limit() == 0 {
+        return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
     }
     Ok((packs, list.into_iter().map(|(p, _)| p).collect()))
 }
@@ -628,5 +656,23 @@ mod tests {
             assert!(e.contains(why), "{why}: {e}");
             assert!(std::fs::read_dir(&d).unwrap().next().is_none(), "nothing written");
         }
+    }
+
+    #[test]
+    fn too_many_directory_entries_are_refused() {
+        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for i in 0..=MAX_ENTRIES {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(0);
+            h.set_mode(0o755);
+            h.set_entry_type(tar::EntryType::Directory);
+            h.set_cksum();
+            t.append_data(&mut h, format!("evals/d{i}"), std::io::empty()).unwrap();
+        }
+        let bytes = t.into_inner().unwrap().finish().unwrap();
+        let d = tmp("many-dirs");
+        let e = unpack(&bytes, &d, &["evals".into()]).unwrap_err().to_string();
+        assert!(e.contains("more than"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

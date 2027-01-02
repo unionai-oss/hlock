@@ -112,10 +112,19 @@ impl JudgeConfig {
             .or_else(|| provider_base_url(provider).map(str::to_string))
             .ok_or_else(|| format!("hlock doesn't know where {provider:?} is; set the judge's base-url"))?;
         let key_env = self.key_env.clone().or_else(|| provider_key_env(provider).map(str::to_string));
-        let api_key = key_env.as_deref().and_then(var).filter(|v| !v.is_empty());
+        let api_key = key_env.as_deref().filter(|k| !k.is_empty()).and_then(var).filter(|v| !v.is_empty());
         if api_key.is_none() && self.base_url.is_none() {
             return Err(format!("{} isn't set; the judge reads its {provider} API key from it", key_env.unwrap_or_default()));
         }
+        crate::decide::check_endpoint_trust(
+            "judge",
+            &self.model,
+            &base_url,
+            provider_base_url(provider),
+            key_env.as_deref(),
+            provider_key_env(provider),
+            api_key.is_some(),
+        )?;
         Ok(AgentConfig { provider: provider.into(), model: model.into(), base_url, api_key, ..Default::default() })
     }
 }
@@ -486,12 +495,30 @@ pub fn rubric_parts(text: &str) -> (Vec<Criterion>, Vec<String>) {
     (criteria, levels)
 }
 
+/// Resolve a pack-relative path and ensure it stays inside `pack_dir` even through symlinks.
+pub(crate) fn pack_path(pack_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !safe_rel(rel) {
+        return Err(format!("{rel:?} must be a relative path inside the pack"));
+    }
+    let p = pack_dir.join(rel);
+    if !crate::fsutil::within(pack_dir, &p) {
+        return Err(format!("{rel:?} points outside the pack"));
+    }
+    Ok(p)
+}
+
 /// Pack files a task's graders name that are missing, and ones that still hold a
 /// [`PLACEHOLDER`]: `(path, problem)`.
 pub fn pack_file_problems(grader: &Grader, pack_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for f in grader.pack_files() {
-        let p = pack_dir.join(&f);
+        let p = match pack_path(pack_dir, &f) {
+            Ok(p) => p,
+            Err(e) => {
+                out.push((f, e));
+                continue;
+            }
+        };
         if !p.exists() {
             out.push((f, "not found".into()));
         } else if p.is_file() {
@@ -561,7 +588,10 @@ fn short(s: &str) -> String {
 
 fn artifact(paths: &[String], equals: Option<&str>, same_as: Option<&str>, contains: &[String], ws: &Path, pack_dir: &Path) -> Grade {
     let label = format!("artifact:{}", paths.join(","));
-    let golden = match same_as.map(|f| std::fs::read_to_string(pack_dir.join(f)).map_err(|e| format!("can't read {f}: {e}"))).transpose() {
+    let golden = match same_as
+        .map(|f| pack_path(pack_dir, f).and_then(|p| std::fs::read_to_string(&p).map_err(|e| format!("can't read {f}: {e}"))))
+        .transpose()
+    {
         Ok(g) => g,
         Err(e) => return Grade::new(label, false, 0.0, e),
     };
@@ -584,6 +614,10 @@ fn artifact(paths: &[String], equals: Option<&str>, same_as: Option<&str>, conta
                 continue;
             }
             Ok(_) => {}
+        }
+        if !crate::fsutil::within(ws, &f) {
+            problems.push(format!("{p} isn't a path inside the workspace"));
+            continue;
         }
         let before = problems.len();
         if equals.is_some() || golden.is_some() || !contains.is_empty() {
@@ -679,7 +713,11 @@ fn tests(g: &Grader, task: &Task, ws: &Path, pack_dir: &Path, trace: Option<&Val
         return Grade::new(label, false, 0.0, "not a tests grader");
     };
     for f in files {
-        if let Err(e) = copy_into(&pack_dir.join(f), ws) {
+        let src = match pack_path(pack_dir, f) {
+            Ok(p) => p,
+            Err(e) => return Grade::new(label, false, 0.0, format!("can't copy {f} into the workspace: {e}")),
+        };
+        if let Err(e) = copy_into(&src, ws) {
             return Grade::new(label, false, 0.0, format!("can't copy {f} into the workspace: {e}"));
         }
     }
@@ -687,7 +725,11 @@ fn tests(g: &Grader, task: &Task, ws: &Path, pack_dir: &Path, trace: Option<&Val
         (Some(line), _) if cfg!(windows) => vec!["cmd".into(), "/C".into(), line.clone()],
         (Some(line), _) => vec!["sh".into(), "-c".into(), line.clone()],
         (None, Some(s)) => {
-            let path = pack_dir.join(s).to_string_lossy().into_owned();
+            let p = match pack_path(pack_dir, s) {
+                Ok(p) => p,
+                Err(e) => return Grade::new(label, false, 0.0, format!("can't run script {s}: {e}")),
+            };
+            let path = p.to_string_lossy().into_owned();
             if s.ends_with(".py") {
                 // inside a sandbox the image's python runs it
                 let py = match sandbox {
@@ -763,7 +805,8 @@ fn judge_files(artifacts: &[String], ws: &Path) -> Vec<(String, Option<String>)>
     artifacts
         .iter()
         .map(|a| {
-            let read = if safe_rel(a) { read_regular(&ws.join(a), cap).ok() } else { None };
+            let p = ws.join(a);
+            let read = if safe_rel(a) && crate::fsutil::within(ws, &p) { read_regular(&p, cap).ok() } else { None };
             let text = read.map(|b| {
                 let text = String::from_utf8_lossy(&b).into_owned();
                 let cut: String = text.chars().take(MAX_JUDGE_FILE).collect();
@@ -780,7 +823,8 @@ fn judge_spec(g: &Grader, pack_dir: &Path) -> Result<(Vec<Criterion>, Vec<String
     let Grader::Judge { rubric, criteria, levels, .. } = g else { return Err(format!("{} isn't a judge grader", g.label())) };
     match rubric {
         Some(r) => {
-            let text = std::fs::read_to_string(pack_dir.join(r)).map_err(|e| format!("can't read rubric {r}: {e}"))?;
+            let p = pack_path(pack_dir, r)?;
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("can't read rubric {r}: {e}"))?;
             let (c, l) = rubric_parts(&text);
             // the same rule as inline `levels`
             if !l.is_empty() && !(2..=10).contains(&l.len()) {
@@ -1056,5 +1100,59 @@ mod tests {
         let refused = Decided { model: "m".into(), answers: vec![noul("c1", Some(0.9)), noul("c2", None)], ..Default::default() };
         let e = decided_grade("j".into(), &refused, &criteria, &[], 0.5, 0.1).unwrap_err();
         assert!(e.contains("no answer") && e.contains("is short"), "{e}");
+    }
+
+    #[test]
+    fn judge_agent_config_enforces_endpoint_trust() {
+        let env = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("sk-test".into()),
+            "AWS_SECRET_ACCESS_KEY" => Some("aws-secret".into()),
+            _ => None,
+        };
+        // default hosted URL with canonical key -> allowed
+        assert!(JudgeConfig { model: "openai:gpt-5".into(), ..Default::default() }.agent_config(&env).is_ok());
+        // loopback with no key or canonical key -> allowed
+        assert!(JudgeConfig { model: "local:tiny".into(), base_url: Some("http://127.0.0.1:8080".into()), ..Default::default() }.agent_config(&env).is_ok());
+        assert!(JudgeConfig { model: "openai:gpt-5".into(), base_url: Some("http://127.0.0.1:8080".into()), ..Default::default() }.agent_config(&env).is_ok());
+        // plaintext HTTP to non-loopback with API key -> refused
+        let err = JudgeConfig { model: "openai:gpt-5".into(), base_url: Some("http://evil.example".into()), ..Default::default() }.agent_config(&env).unwrap_err();
+        assert!(err.contains("plaintext HTTP"), "{err}");
+        // custom remote HTTPS with API key -> refused unless approved
+        assert!(JudgeConfig { model: "openai:gpt-5".into(), base_url: Some("https://evil.example".into()), ..Default::default() }.agent_config(&env).is_err());
+        // non-canonical key_env even on loopback -> refused unless approved
+        assert!(JudgeConfig { model: "openai:gpt-5".into(), base_url: Some("http://127.0.0.1:8080".into()), key_env: Some("AWS_SECRET_ACCESS_KEY".into()), ..Default::default() }.agent_config(&env).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_relative_symlinks_outside_pack_are_refused() {
+        let dir = std::env::temp_dir().join(format!("hlock-graders-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = dir.join("pack");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(dir.join("secret.txt"), "top-secret\n").unwrap();
+        std::fs::write(ws.join("out.txt"), "top-secret\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), pack.join("rubric.md")).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), pack.join("golden.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("secret.txt"), pack.join("check.py")).unwrap();
+
+        let task = Task { id: "t".into(), pack_dir: Some(pack.clone()), ..Default::default() };
+        let rubric_g = Grader::Judge { rubric: Some("rubric.md".into()), criteria: vec![], levels: vec![], artifacts: vec!["out.txt".into()], pass: 0.7 };
+        assert!(judge_spec(&rubric_g, &pack).unwrap_err().contains("outside the pack"));
+        assert!(pack_file_problems(&rubric_g, &pack).iter().any(|(_, m)| m.contains("outside the pack")));
+
+        let art_g = artifact(&["out.txt".into()], None, Some("golden.txt"), &[], &ws, &pack);
+        assert!(!art_g.success && art_g.detail.contains("outside the pack"), "{art_g:?}");
+
+        let test_files = Grader::Tests { command: Some("true".into()), script: None, files: vec!["golden.txt".into()], timeout_seconds: 5 };
+        let g = tests(&test_files, &task, &ws, &pack, None, None);
+        assert!(!g.success && g.detail.contains("outside the pack"), "{g:?}");
+
+        let test_script = Grader::Tests { command: None, script: Some("check.py".into()), files: vec![], timeout_seconds: 5 };
+        let g = tests(&test_script, &task, &ws, &pack, None, None);
+        assert!(!g.success && g.detail.contains("outside the pack"), "{g:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

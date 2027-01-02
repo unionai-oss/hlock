@@ -205,6 +205,14 @@ fn a_custom_backend_runs_what_it_says_it_runs() {
         lock: Some(dir.join("harness.lock")),
         ..Default::default()
     };
+    let hlock_home = dir.join("hlock-home");
+    std::env::set_var("HLOCK_HOME", &hlock_home);
+    // untrusted project-defined backend command is refused before executing
+    assert!(tune(m.clone(), &spec).is_err());
+    let exe = harness_lock_core::worker::Backend::resolve(&m, Some("mine")).unwrap().trust_executable().unwrap();
+    let mut store = harness_lock_core::trust::TrustStore::default();
+    store.approve([&exe]);
+    store.save(&harness_lock_core::profiles::Ctx::from_process()).unwrap();
     let o = tune(m.clone(), &spec).unwrap();
     assert_eq!(o.report["backend"], "mine");
     let stages = o.report["stages"].as_array().unwrap();

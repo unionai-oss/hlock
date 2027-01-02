@@ -37,7 +37,7 @@ pub const RENAMED: &[(&str, &str)] = &[("devbox", "local"), ("cluster", "flyte")
 
 /// The work items hlock's stock handlers run. A backend lists the ones it runs in its
 /// `backend.describe` answer.
-pub const KINDS: &[&str] = &["llm.run_trial", "data.load", "data.synthetic", "grade", "prompt.search", "ft.lora"];
+pub const KINDS: &[&str] = &["llm.run_trial", "data.load", "data.synthetic", "grade", "prompt.search", "harness.optimize", "ft.lora"];
 
 /// The work item that asks a backend what it runs.
 pub const DESCRIBE: &str = "backend.describe";
@@ -179,13 +179,34 @@ impl Backend {
         format!("{}\0{}", self.name, self.options)
     }
 
+    /// The executable this backend runs when it isn't built in (a command or a
+    /// `module:attr` Python object): must be approved in [`crate::trust::TrustStore`]
+    /// before hlock runs it.
+    pub fn trust_executable(&self) -> Option<crate::trust::Executable> {
+        match &self.runner {
+            Runner::Command(argv) if !argv.is_empty() => crate::trust::backend_executable("backend", &self.name, Some(argv.as_slice()), None),
+            Runner::Python { object: Some(obj) } => crate::trust::backend_executable("backend", &self.name, None, Some(obj.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Fail unless this backend is built in or approved on this machine.
+    pub fn require_trusted(&self) -> Result<()> {
+        if let Some(exe) = self.trust_executable() {
+            crate::trust::require_approved(&exe, &crate::profiles::Ctx::from_process())?;
+        }
+        Ok(())
+    }
+
     /// The process that runs this backend's work items, or `None` for `offline`.
     pub fn executor(&self) -> Option<ProcessExecutor> {
-        match &self.runner {
-            Runner::Offline | Runner::Embedded => None,
-            Runner::Python { .. } => Some(ProcessExecutor::python()),
-            Runner::Command(argv) => Some(ProcessExecutor::command(argv.clone())),
-        }
+        let mut exec = match &self.runner {
+            Runner::Offline | Runner::Embedded => return None,
+            Runner::Python { .. } => ProcessExecutor::python(),
+            Runner::Command(argv) => ProcessExecutor::command(argv.clone()),
+        };
+        exec.trust = self.trust_executable();
+        Some(exec)
     }
 }
 
@@ -222,6 +243,9 @@ pub struct TaskRequest {
     pub workdir: String,
     #[serde(default)]
     pub plan: serde_json::Value,
+    /// `data.load` / `data.synthetic`: `{"source": ...}` where the Python worker reads it.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub data: serde_json::Value,
     /// `harness.optimize`'s payload: the bundle, the splits, how to evaluate, the budget
     /// (`specs/tune-optimizers.md` §3.3).
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
@@ -249,6 +273,7 @@ impl TaskRequest {
             seed: 0,
             workdir: workdir.to_string_lossy().to_string(),
             plan: json!({}),
+            data: serde_json::Value::Null,
             optimize: serde_json::Value::Null,
             optimizer: serde_json::Value::Null,
         }
@@ -271,9 +296,15 @@ impl TaskRequest {
         self
     }
 
-    /// The tune plan: depth, data, axes.
+    /// The tune plan: depth, data, axes. When `plan` carries a `data` source, also
+    /// populate top-level `data` as `{"source": ...}` for `data.load` and `data.synthetic`.
     pub fn plan(mut self, plan: &serde_json::Value) -> TaskRequest {
         self.plan = plan.clone();
+        match plan.get("data") {
+            Some(serde_json::Value::String(s)) => self.data = json!({"source": s}),
+            Some(v @ serde_json::Value::Object(_)) => self.data = v.clone(),
+            _ => {}
+        }
         self
     }
 
@@ -421,6 +452,7 @@ impl Worker {
 
     /// What the backend runs: asked once, the first time it's needed.
     pub fn describe(&self) -> Result<&Describe> {
+        self.backend.require_trusted()?;
         self.described
             .get_or_init(|| {
                 std::fs::create_dir_all(&self.scratch).map_err(|e| e.to_string())?;
@@ -442,11 +474,14 @@ impl Worker {
 
     /// Run a `kind` work item in `workspace`.
     pub fn call(&self, kind: &str, stack: Option<&Stack>, task: Option<&Task>, seed: u64, workspace: &Path, plan: &serde_json::Value) -> Result<TaskResult> {
+        self.backend.require_trusted()?;
         self.exec.call(&TaskRequest::new(&self.backend, kind, workspace).trial(stack, task, seed).plan(plan))
     }
 
     /// Run `harness.optimize` with `optimizer` on `payload`, in `workspace`.
     pub fn optimize(&self, optimizer: &crate::optimize::Optimizer, workspace: &Path, plan: &serde_json::Value, payload: serde_json::Value) -> Result<TaskResult> {
+        self.backend.require_trusted()?;
+        optimizer.require_trusted()?;
         self.exec.call(&TaskRequest::new(&self.backend, "harness.optimize", workspace).plan(plan).optimize(optimizer, payload))
     }
 
@@ -566,6 +601,8 @@ pub struct ProcessExecutor {
     label: String,
     /// How long one call may take (`HLOCK_WORKER_TIMEOUT` seconds, default an hour).
     timeout: Duration,
+    /// Non-builtin executable that must be approved before spawning.
+    trust: Option<crate::trust::Executable>,
 }
 
 /// The default for `HLOCK_WORKER_TIMEOUT`, in seconds.
@@ -581,17 +618,24 @@ impl ProcessExecutor {
     /// it can be pinned to the one that has `hlock` installed (e.g. a project venv).
     pub fn python() -> Self {
         let interp = std::env::var("HL_PYTHON").unwrap_or_else(|_| "python3".to_string());
-        ProcessExecutor { argv: vec![interp, "-m".into(), "hlock.tasks.worker".into()], label: "python worker".into(), timeout: worker_timeout() }
+        ProcessExecutor { argv: vec![interp, "-m".into(), "hlock.tasks.worker".into()], label: "python worker".into(), timeout: worker_timeout(), trust: None }
     }
 
     /// A command backend: `argv`, then the request and response paths.
     pub fn command(argv: Vec<String>) -> Self {
         let label = format!("backend command `{}`", argv.first().map(String::as_str).unwrap_or_default());
-        ProcessExecutor { argv, label, timeout: worker_timeout() }
+        ProcessExecutor { argv, label, timeout: worker_timeout(), trust: None }
     }
 
     /// Send `req` and return the response's `result`.
     fn exchange(&self, req: &TaskRequest) -> Result<serde_json::Value> {
+        if let Some(exe) = &self.trust {
+            crate::trust::require_approved(exe, &crate::profiles::Ctx::from_process())?;
+        } else if let Some(obj) = req.backend_object.as_deref() {
+            if let Some(exe) = crate::trust::backend_executable("backend", &req.backend, None, Some(obj)) {
+                crate::trust::require_approved(&exe, &crate::profiles::Ctx::from_process())?;
+            }
+        }
         let workspace = Path::new(&req.workdir);
         let req_path = workspace.join("_al_request.json");
         let out_path = workspace.join("_al_response.json");
@@ -921,6 +965,56 @@ mod tests {
         assert_eq!((code, v["error"].clone()), (1, json!("unsupported contract version 2")));
         std::fs::write(&req, "nope").unwrap();
         assert_eq!(serve_files(&Echo, &req, &resp), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kinds_and_task_request_data_and_backend_trust_gate() {
+        assert!(KINDS.contains(&"harness.optimize"));
+        let b = Backend::offline();
+        let req = TaskRequest::new(&b, "data.synthetic", Path::new("/w")).plan(&json!({"data": "synthetic:5"}));
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["plan"]["data"], "synthetic:5");
+        assert_eq!(v["data"]["source"], "synthetic:5");
+        let empty = TaskRequest::new(&b, "grade", Path::new("/w")).plan(&json!({}));
+        assert!(serde_json::to_value(&empty).unwrap().get("data").is_none());
+
+        // Built-in backends need no approval; project command / python backends do
+        let m = manifest("");
+        assert!(Backend::resolve(&m, Some("offline")).unwrap().trust_executable().is_none());
+        assert!(Backend::resolve(&m, Some("local")).unwrap().trust_executable().is_none());
+        assert!(Backend::resolve(&m, Some("flyte")).unwrap().trust_executable().is_none());
+
+        let d = tmp("trust-gate");
+        let marker = d.join("executed");
+        let script = d.join("untrusted-backend");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\nexit 0\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = manifest(&format!(
+            "[backends.evil]\ncommand = [\"{}\"]\n[backends.pyevil]\npython = \"evil_mod:EvilBackend\"\n",
+            script.display()
+        ));
+        let evil = Backend::resolve(&m, Some("evil")).unwrap();
+        assert!(evil.source().contains("command"));
+        let exe = evil.trust_executable().expect("command backend needs trust");
+        assert!(!marker.exists(), "resolve/source must not execute the command");
+        let w = Worker::for_backend(&evil, d.join("desc")).unwrap();
+        assert!(w.describe().is_err(), "untrusted command backend must fail before describe");
+        assert!(w.call("grade", None, None, 0, &d, &json!({})).is_err(), "untrusted command backend must fail before call");
+        assert!(!marker.exists(), "untrusted command backend must never execute");
+
+        let pyevil = Backend::resolve(&m, Some("pyevil")).unwrap();
+        assert!(pyevil.trust_executable().is_some(), "python object backend needs trust");
+        let pw = Worker::for_backend(&pyevil, d.join("pydesc")).unwrap();
+        assert!(pw.describe().is_err(), "untrusted python object backend must fail before describe");
+
+        // Approving in a temp TrustStore permits it
+        let ctx = crate::profiles::Ctx { home: d.join("home"), cwd: d.clone(), env: std::collections::BTreeMap::new(), path: vec![] };
+        assert!(crate::trust::require_approved(&exe, &ctx).is_err());
+        let mut store = crate::trust::TrustStore::load(&ctx).unwrap();
+        store.approve([&exe]);
+        store.save(&ctx).unwrap();
+        assert!(crate::trust::require_approved(&exe, &ctx).is_ok());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

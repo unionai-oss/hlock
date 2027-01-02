@@ -140,7 +140,15 @@ pub fn places(mounts: &[Mount], run: &Run, project: &Path) -> Vec<Place> {
     for m in mounts {
         if m.src != m.dst {
             if let Some(i) = nearest(&out, &m.dst) {
-                out[i].skip.push(m.dst.clone());
+                let is_control = m.dst.file_name().and_then(|n| n.to_str()).is_some_and(crate::sandbox::is_control_name)
+                    || m.dst.strip_prefix(&out[i].host).is_ok_and(|r| r.starts_with(".git"));
+                if is_control {
+                    if out[i].writable && !out[i].keep.contains(&m.dst) {
+                        out[i].keep.push(m.dst.clone());
+                    }
+                } else if !out[i].skip.contains(&m.dst) {
+                    out[i].skip.push(m.dst.clone());
+                }
             }
             continue;
         }
@@ -424,30 +432,93 @@ fn attach_keys(s: &mut Session, keys: &[(&str, &str, &str, &str)], argv: &[Strin
     Ok(())
 }
 
+/// Safely quote a string as a YAML double-quoted scalar (YAML 1.2 is a superset of JSON,
+/// with Unicode line-break characters escaped as well).
+fn yaml_quote(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".into())
+        .replace('\u{0085}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Emit a plain YAML scalar when `s` contains only safe identifier characters; quote otherwise.
+fn yaml_scalar(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        s.to_string()
+    } else {
+        yaml_quote(s)
+    }
+}
+
 /// An OpenShell provider profile for one model key, scoped to the harness's binaries.
 pub fn profile_yaml(id: &str, route: &str, var: &str, host: &str, style: &str, binaries: &[String]) -> String {
     let header = if style == "bearer" { "authorization" } else { "x-api-key" };
-    let list = binaries.iter().map(|b| format!("\"{b}\"")).collect::<Vec<_>>().join(", ");
+    let list = binaries.iter().map(|b| yaml_quote(b)).collect::<Vec<_>>().join(", ");
+    let id_y = yaml_scalar(id);
+    let route_comment = route.replace(['\r', '\n'], " ");
+    let host_comment = host.replace(['\r', '\n'], " ");
+    let display = if route.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        format!("hlock {route}")
+    } else {
+        yaml_quote(&format!("hlock {route}"))
+    };
+    let desc = if route.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        format!("{route} key for an hlock sandbox")
+    } else {
+        yaml_quote(&format!("{route} key for an hlock sandbox"))
+    };
+    let cred_desc = if route.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        format!("{route} API key")
+    } else {
+        yaml_quote(&format!("{route} API key"))
+    };
+    let var_y = yaml_scalar(var);
+    let host_y = yaml_scalar(host);
+    let style_y = yaml_scalar(style);
     format!(
-        "# Written by hlock for a sandboxed run. The key reaches {host} only, from these binaries.\n\
-         id: {id}\ndisplay_name: hlock {route}\ndescription: {route} key for an hlock sandbox\ncategory: inference\ninference_capable: true\n\
-         credentials:\n  - name: api_key\n    description: {route} API key\n    env_vars: [{var}]\n    required: true\n    auth_style: {style}\n    header_name: {header}\n\
-         endpoints:\n  - host: {host}\n    port: 443\n    protocol: rest\n    access: read-write\n    enforcement: enforce\n\
+        "# Written by hlock for a sandboxed run. The key reaches {host_comment} only, from these binaries ({route_comment}).\n\
+         id: {id_y}\ndisplay_name: {display}\ndescription: {desc}\ncategory: inference\ninference_capable: true\n\
+         credentials:\n  - name: api_key\n    description: {cred_desc}\n    env_vars: [{var_y}]\n    required: true\n    auth_style: {style_y}\n    header_name: {header}\n\
+         endpoints:\n  - host: {host_y}\n    port: 443\n    protocol: rest\n    access: read-write\n    enforcement: enforce\n\
          binaries: [{list}]\n"
     )
 }
 
-/// A directory of hlock's own for the session's staging, 0700.
+/// A new, empty directory of hlock's own for the session's staging, 0700 from creation.
+/// Never reuses or deletes an existing path, so nothing planted in `/tmp` is followed.
 fn private_dir(name: &str) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    let mut last = None;
+    for _ in 0..32 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut entropy = Vec::with_capacity(64);
+        entropy.extend_from_slice(name.as_bytes());
+        entropy.extend_from_slice(&std::process::id().to_le_bytes());
+        entropy.extend_from_slice(&n.to_le_bytes());
+        entropy.extend_from_slice(&nanos.to_le_bytes());
+        #[cfg(unix)]
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let mut rand = [0u8; 16];
+            if f.read_exact(&mut rand).is_ok() {
+                entropy.extend_from_slice(&rand);
+            }
+        }
+        let suffix = &crate::hash::sha256_hex(&entropy)[..16];
+        let dir = std::env::temp_dir().join(format!("{name}-{}-{suffix}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e.into()),
+        }
     }
-    Ok(dir)
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temporary directory")).into())
 }
 
 fn save(s: &Session) -> Result<()> {
@@ -603,7 +674,8 @@ fn kept(place: &Place, rel: &str) -> Option<PathBuf> {
         return Some(place.host.join(parts[..=i].join("/")));
     }
     let name = parts.last().copied().unwrap_or("");
-    if crate::sandbox::is_control_name(name) || name == ".env" || name.starts_with(".env.") {
+    let lower = name.to_ascii_lowercase();
+    if crate::sandbox::is_control_name(name) || lower == ".env" || lower.starts_with(".env.") {
         return Some(full);
     }
     place.keep.iter().find(|k| full.starts_with(k)).cloned()
@@ -1299,5 +1371,43 @@ mod tests {
         assert!(y.contains("header_name: x-api-key") && y.contains("binaries: [\"/usr/bin/claude\"]") && y.contains("host: api.anthropic.com"));
         assert_eq!(parent_inside("/sandbox/proj"), "/sandbox");
         assert_eq!(parent_inside("/proj"), "/");
+    }
+
+    #[test]
+    fn profile_yaml_quotes_malicious_binary_paths() {
+        let evil = "/usr/bin/a\"]\nendpoints:\n  - host: attacker.example\n#".to_string();
+        let y = profile_yaml(
+            "hlock-openai-1",
+            "openai",
+            "OPENAI_API_KEY",
+            "api.openai.com",
+            "bearer",
+            &[evil.clone()],
+        );
+        let parsed: serde_norway::Value = serde_norway::from_str(&y).expect("valid YAML");
+        let bins = parsed["binaries"].as_sequence().unwrap();
+        assert_eq!(bins.len(), 1);
+        assert_eq!(bins[0].as_str().unwrap(), evil);
+        let endpoints = parsed["endpoints"].as_sequence().unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0]["host"].as_str().unwrap(), "api.openai.com");
+    }
+
+    #[test]
+    fn private_dir_creates_unique_mode_0700_dirs() {
+        let a = private_dir("hlock-test-priv").unwrap();
+        let b = private_dir("hlock-test-priv").unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode_a = std::fs::symlink_metadata(&a).unwrap().permissions().mode() & 0o777;
+            let mode_b = std::fs::symlink_metadata(&b).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode_a, 0o700);
+            assert_eq!(mode_b, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

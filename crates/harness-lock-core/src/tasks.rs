@@ -62,8 +62,10 @@ impl Task {
         }
         if let (Some(dir), true) = (&self.pack_dir, crate::fsutil::safe_rel(&self.prompt)) {
             let p = dir.join(&self.prompt);
-            if let Ok(t) = std::fs::read_to_string(&p) {
-                self.prompt_text = t;
+            if crate::fsutil::within(dir, &p) {
+                if let Ok(t) = std::fs::read_to_string(&p) {
+                    self.prompt_text = t;
+                }
             }
         }
     }
@@ -157,7 +159,7 @@ pub fn valid_task_id(id: &str) -> bool {
 
 /// A task's id and the paths it names in the pack and the workspace must stay inside
 /// them. An empty id is left for [`EvalPack::check`] to report.
-fn check_task_paths(t: &Task) -> Result<()> {
+fn check_task_paths(t: &Task, pack_dir: &Path) -> Result<()> {
     let bad = |m: String| Err(Error::EvalPack(m));
     if !t.id.is_empty() && !valid_task_id(&t.id) {
         return bad(format!("task id {:?} may only have letters, digits, '.', '_' and '-'", t.id));
@@ -165,8 +167,13 @@ fn check_task_paths(t: &Task) -> Result<()> {
     let name = if t.id.is_empty() { "a task" } else { t.id.as_str() };
     let paths = [("prompt", Some(t.prompt.clone()).filter(|p| !p.is_empty())), ("fixtures", t.fixtures.as_ref().map(|p| p.to_string_lossy().into_owned())), ("solution", t.solution.as_ref().map(|p| p.to_string_lossy().into_owned()))];
     for (key, p) in paths {
-        if let Some(p) = p.filter(|p| !crate::fsutil::safe_rel(p)) {
-            return bad(format!("{name}: {key} {p:?} must be a relative path inside the pack (no leading '/', no '..')"));
+        if let Some(p) = p {
+            if !crate::fsutil::safe_rel(&p) {
+                return bad(format!("{name}: {key} {p:?} must be a relative path inside the pack (no leading '/', no '..')"));
+            }
+            if !crate::fsutil::within(pack_dir, &pack_dir.join(&p)) {
+                return bad(format!("{name}: {key} {p:?} points outside the pack"));
+            }
         }
     }
     if let Some(a) = t.expected_artifacts().into_iter().find(|a| !crate::fsutil::safe_rel(a)) {
@@ -293,7 +300,7 @@ impl EvalPack {
             .map_err(|e| Error::EvalPack(format!("invalid pack.toml: {e}")))?;
         let mut tasks = file.task;
         for t in tasks.iter_mut() {
-            check_task_paths(t)?;
+            check_task_paths(t, &p)?;
             t.pack_dir = Some(p.clone());
             t.load_prompt_text();
         }
@@ -355,6 +362,8 @@ impl EvalPack {
             }
             if t.prompt.is_empty() {
                 issues.push(PackIssue::error(id, "no prompt file".into()));
+            } else if !crate::fsutil::within(&self.path, &self.path.join(&t.prompt)) {
+                issues.push(PackIssue::error(id, format!("prompt file {} points outside the pack", t.prompt)));
             } else if !self.path.join(&t.prompt).is_file() {
                 issues.push(PackIssue::error(id, format!("prompt file {} not found", t.prompt)));
             } else if t.prompt_text.trim().is_empty() {
@@ -367,12 +376,17 @@ impl EvalPack {
             }
             let fixtures = t.fixtures.as_ref().map(|f| self.path.join(f));
             if let Some(dir) = &fixtures {
-                if !dir.is_dir() {
+                if !crate::fsutil::within(&self.path, dir) {
+                    issues.push(PackIssue::error(id, format!("fixtures directory {} points outside the pack", t.fixtures.as_ref().unwrap().display())));
+                } else if !dir.is_dir() {
                     issues.push(PackIssue::error(id, format!("fixtures directory {} not found", t.fixtures.as_ref().unwrap().display())));
                 }
             }
             if let Some(sol) = &t.solution {
-                if !self.path.join(sol).is_dir() {
+                let sol_path = self.path.join(sol);
+                if !crate::fsutil::within(&self.path, &sol_path) {
+                    issues.push(PackIssue::error(id, format!("solution directory {} points outside the pack", sol.display())));
+                } else if !sol_path.is_dir() {
                     issues.push(PackIssue::error(id, format!("solution directory {} not found", sol.display())));
                 }
             }
@@ -422,7 +436,7 @@ impl EvalPack {
             for g in t.grader_list().into_iter().flatten() {
                 match &g {
                     Grader::Judge { rubric: Some(r), .. } if effective.is_some_and(JudgeConfig::is_decider) => {
-                        let text = std::fs::read_to_string(self.path.join(r)).unwrap_or_default();
+                        let text = crate::graders::pack_path(&self.path, r).ok().and_then(|p| std::fs::read_to_string(&p).ok()).unwrap_or_default();
                         let (c, l) = crate::graders::rubric_parts(&text);
                         if !text.is_empty() && c.is_empty() && l.is_empty() {
                             issues.push(PackIssue::warn(id, format!("{r} has no criteria (`- ` items) or `## Levels`, so a decision model can't judge it; add them, or use an LLM judge")));
@@ -509,10 +523,10 @@ impl EvalPack {
             Some(d) if d.is_dir() => vec![d.to_path_buf()],
             Some(d) => return Err(Error::EvalPack(format!("{} isn't a directory", d.display()))),
             None => {
-                let sol = task.solution.as_ref().map(|s| self.path.join(s)).filter(|p| p.is_dir()).ok_or_else(|| {
+                let sol = task.solution.as_ref().map(|s| self.path.join(s)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir()).ok_or_else(|| {
                     Error::EvalPack(format!("task {id} has no solution directory; name a directory to grade"))
                 })?;
-                task.fixtures.iter().map(|f| self.path.join(f)).filter(|p| p.is_dir()).chain([sol]).collect()
+                task.fixtures.iter().map(|f| self.path.join(f)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir()).chain([sol]).collect()
             }
         };
         // a fresh directory of our own, removed (with only what's in it) when it drops
@@ -532,8 +546,13 @@ impl EvalPack {
             return Err(Error::EvalPack(format!("{} already exists and isn't empty", dest.display())));
         }
         let fixtures = task.fixtures.as_ref().map(|f| self.path.join(f));
-        if let Some(dir) = fixtures.as_ref().filter(|d| !d.is_dir()) {
-            return Err(Error::EvalPack(format!("task {id}: fixtures directory {} not found", dir.display())));
+        if let Some(dir) = &fixtures {
+            if !crate::fsutil::within(&self.path, dir) {
+                return Err(Error::EvalPack(format!("task {id}: fixtures directory {} points outside the pack", dir.display())));
+            }
+            if !dir.is_dir() {
+                return Err(Error::EvalPack(format!("task {id}: fixtures directory {} not found", dir.display())));
+            }
         }
         fill_workspace(dest, fixtures)?;
         Ok(task)
@@ -544,7 +563,7 @@ impl EvalPack {
     fn grade_fresh(&self, t: &Task, extra: Option<&Path>, opts: &GradeOptions) -> Result<Vec<Grade>> {
         let scratch = crate::graders::ScratchDir::new("fresh")?;
         let ws = task_workspace(&scratch.0, &t.id)?;
-        fill_workspace(&ws, t.fixtures.iter().map(|f| self.path.join(f)).chain(extra.map(Path::to_path_buf)).filter(|p| p.is_dir()))?;
+        fill_workspace(&ws, t.fixtures.iter().map(|f| self.path.join(f)).chain(extra.map(Path::to_path_buf)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir()))?;
         Ok(self.grade_with(t, &ws, opts))
     }
 
@@ -558,7 +577,7 @@ impl EvalPack {
             if !t.grader_list().iter().any(|g| matches!(g, Ok(Grader::Judge { .. }))) {
                 continue;
             }
-            let sol = t.solution.as_ref().map(|s| self.path.join(s)).filter(|p| p.is_dir());
+            let sol = t.solution.as_ref().map(|s| self.path.join(s)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir());
             let runs: Vec<(&str, Option<&Path>)> = sol.as_deref().map(|p| ("solution", Some(p))).into_iter().chain([("fixtures", None)]).collect();
             for (run, extra) in runs {
                 let (ga, gb) = match (self.grade_fresh(t, extra, &judge_only(a)), self.grade_fresh(t, extra, &judge_only(b))) {
@@ -619,7 +638,7 @@ impl EvalPack {
                 if std::fs::symlink_metadata(&ws).is_ok() {
                     std::fs::remove_dir_all(&ws)?;
                 }
-                fill_workspace(&ws, t.fixtures.iter().map(|f| self.path.join(f)).chain(extra.map(Path::to_path_buf)).filter(|p| p.is_dir()))
+                fill_workspace(&ws, t.fixtures.iter().map(|f| self.path.join(f)).chain(extra.map(Path::to_path_buf)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir()))
             };
             // skipped judges might fail where the rest pass, so a judged task can only be
             // said to pass without any work when its judges ran
@@ -634,7 +653,7 @@ impl EvalPack {
                     issues.push(PackIssue::warn(id, "its graders pass on the fixtures alone, so it passes without any work".into()));
                 }
             }
-            match t.solution.as_ref().map(|s| self.path.join(s)).filter(|p| p.is_dir()) {
+            match t.solution.as_ref().map(|s| self.path.join(s)).filter(|p| crate::fsutil::within(&self.path, p) && p.is_dir()) {
                 Some(sol) => {
                     if let Err(e) = fresh(Some(&sol)) {
                         issues.push(PackIssue::error(id, format!("can't set up its solution: {e}")));
@@ -664,5 +683,49 @@ impl EvalPack {
         }
         drop(root);
         issues
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_pack_paths_outside_pack_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("hlock-tasks-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pack = dir.join("pack");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "SECRET").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), pack.join("prompt.md")).unwrap();
+        std::fs::write(
+            pack.join("pack.toml"),
+            "[pack]\nname = \"t/sym\"\nversion = \"0.1.0\"\ndomain = \"test\"\n\n[[task]]\nid = \"a\"\nprompt = \"prompt.md\"\n",
+        )
+        .unwrap();
+
+        let err = EvalPack::load(pack.to_str().unwrap(), None).unwrap_err().to_string();
+        assert!(err.contains("points outside the pack"), "{err}");
+
+        // even if Task::load_prompt_text is called directly, it refuses symlinks outside pack_dir
+        let mut t = Task { id: "a".into(), prompt: "prompt.md".into(), pack_dir: Some(pack.clone()), ..Default::default() };
+        t.load_prompt_text();
+        assert!(t.prompt_text.is_empty());
+
+        // symlinked fixtures directory outside pack is rejected too
+        std::fs::remove_file(pack.join("prompt.md")).unwrap();
+        std::fs::write(pack.join("prompt.md"), "Do it.\n").unwrap();
+        std::os::unix::fs::symlink(&outside, pack.join("fixtures")).unwrap();
+        std::fs::write(
+            pack.join("pack.toml"),
+            "[pack]\nname = \"t/sym\"\nversion = \"0.1.0\"\ndomain = \"test\"\n\n[[task]]\nid = \"a\"\nprompt = \"prompt.md\"\nfixtures = \"fixtures\"\n",
+        )
+        .unwrap();
+        let err = EvalPack::load(pack.to_str().unwrap(), None).unwrap_err().to_string();
+        assert!(err.contains("points outside the pack"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

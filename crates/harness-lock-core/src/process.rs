@@ -77,7 +77,7 @@ pub fn run(mut cmd: Command, limits: &Limits) -> std::io::Result<Output> {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn()?;
-    let _live = (!limits.untracked).then(|| Live::register(&child));
+    let mut live = (!limits.untracked).then(|| Live::register(&child));
     let max = limits.max_bytes;
     let (tx_out, rx_out) = mpsc::channel();
     let (tx_err, rx_err) = mpsc::channel();
@@ -90,25 +90,49 @@ pub fn run(mut cmd: Command, limits: &Limits) -> std::io::Result<Output> {
     let start = Instant::now();
     let mut timed_out = false;
     let status = loop {
+        #[cfg(unix)]
+        match child_exited_unreaped(&child) {
+            Ok(true) => {
+                // Stop leftovers in the child's process group BEFORE reaping the leader,
+                // while the unreaped zombie keeps its PID/PGID reserved against reuse.
+                if limits.kill_leftovers {
+                    kill_group(&child);
+                }
+                // Unregister before reaping so stop_all() can never signal a reaped PID
+                // and Live does not stay registered across DRAIN_GRACE.
+                drop(live.take());
+                break child.wait().ok();
+            }
+            Ok(false) if limits.timeout.is_some_and(|t| start.elapsed() > t) => {
+                timed_out = true;
+                stop(&mut child, &mut live);
+                break None;
+            }
+            Ok(false) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                stop(&mut child, &mut live);
+                break None;
+            }
+        }
+        #[cfg(not(unix))]
         match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
+            Ok(Some(s)) => {
+                drop(live.take());
+                break Some(s);
+            }
             Ok(None) if limits.timeout.is_some_and(|t| start.elapsed() > t) => {
                 timed_out = true;
-                stop(&mut child);
+                stop(&mut child, &mut live);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
-                stop(&mut child);
+                stop(&mut child, &mut live);
                 break None;
             }
         }
     };
-    // The group leader is reaped now, but its group id can't be reused while any member
-    // lives, so stopping the group is still safe.
-    if status.is_some() && limits.kill_leftovers {
-        kill_group(&child);
-    }
+    drop(live.take());
     let deadline = Instant::now() + DRAIN_GRACE;
     let take = |rx: mpsc::Receiver<(Vec<u8>, bool)>| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_default();
     let (stdout, t1) = take(rx_out);
@@ -143,16 +167,18 @@ impl Drop for Live {
 /// Ctrl-C: children run in their own process group, so the terminal's SIGINT doesn't
 /// reach them. Each `run` then returns as if the child had been killed.
 pub fn stop_all() {
-    let pids = LIVE.lock().map(|v| v.clone()).unwrap_or_default();
-    for pid in pids {
-        kill_pid_group(pid);
+    if let Ok(pids) = LIVE.lock() {
+        for &pid in pids.iter() {
+            kill_pid_group(pid);
+        }
     }
 }
 
-/// Stop the child and everything in its process group, then reap it.
-fn stop(child: &mut Child) {
+/// Stop the child and everything in its process group, unregister it, then reap it.
+fn stop(child: &mut Child, live: &mut Option<Live>) {
     kill_group(child);
     let _ = child.kill();
+    drop(live.take());
     let _ = child.wait();
 }
 
@@ -160,15 +186,45 @@ fn kill_group(child: &Child) {
     kill_pid_group(child.id());
 }
 
+/// Poll whether `child` has exited without reaping it (`WNOWAIT`), so callers can signal
+/// its process group while the zombie still reserves its PID/PGID against reuse.
 #[cfg(unix)]
+#[allow(unsafe_code)]
+fn child_exited_unreaped(child: &Child) -> std::io::Result<bool> {
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        return Ok(false);
+    };
+    if pid <= 0 {
+        return Ok(false);
+    }
+    // SAFETY: `libc::siginfo_t` is a C POD struct whose all-zero bit pattern is valid and
+    // required by POSIX `waitid(2)` so `si_signo` stays 0 when `WNOHANG` finds no exited
+    // child. `waitid` writes only to our stack-allocated `info` and inspects our own
+    // unreaped child without reaping it (`WNOWAIT`).
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT);
+        if rc == 0 {
+            return Ok(info.si_signo != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            return Ok(false);
+        }
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
 fn kill_pid_group(pid: u32) {
     let Ok(pgid) = libc::pid_t::try_from(pid) else { return };
     if pgid > 0 {
-        // SAFETY: killpg(2) takes plain integers and touches no memory of ours. The child
-        // was spawned with `process_group(0)`, so its pid is its group id. `run` calls
-        // this before reaping the leader (an unreaped zombie keeps the id reserved), or
-        // after reaping it while it's still registered in LIVE for `stop_all`; in that
-        // short window a reused id would have to land on a new group leader too.
+        // SAFETY: `killpg(2)` takes plain integer arguments and accesses no Rust memory.
+        // Every child spawned by `run` is placed in its own process group (`process_group(0)`),
+        // and all callers invoke this strictly before reaping the group leader (while `LIVE`
+        // holds the lock in `stop_all` and `run` unregisters `Live` before `child.wait()`),
+        // so `pgid` cannot have been recycled to an unrelated process.
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);
         }
@@ -254,5 +310,35 @@ mod tests {
         let out = run(sh("sleep 30 & echo hi"), &Limits { kill_leftovers: false, ..Limits::timeout(Duration::from_secs(10)) }).unwrap();
         assert!(out.success);
         assert!(t.elapsed() < DRAIN_GRACE + Duration::from_secs(2), "took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn live_unregisters_before_drain_grace() {
+        let marker = std::env::temp_dir().join(format!("hlock-proc-live-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("echo $$ > {}; sleep 1 & echo hi", marker.display());
+        let marker_for_thread = marker.clone();
+        let handle = std::thread::spawn(move || {
+            run(sh(&script), &Limits { kill_leftovers: false, ..Limits::timeout(Duration::from_secs(10)) }).unwrap()
+        });
+        // Wait for the child to write its PID and exit (entering DRAIN_GRACE because sleep 4 holds stdout).
+        let mut child_pid = None;
+        for _ in 0..100 {
+            if let Ok(s) = std::fs::read_to_string(&marker_for_thread) {
+                if let Ok(p) = s.trim().parse::<u32>() {
+                    child_pid = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = child_pid.expect("child should write its pid");
+        // Give the leader a moment to exit while `run` is still blocked in DRAIN_GRACE.
+        std::thread::sleep(Duration::from_millis(300));
+        let still_live = LIVE.lock().unwrap().contains(&pid);
+        assert!(!still_live, "child pid {pid} must be unregistered before DRAIN_GRACE");
+        let out = handle.join().unwrap();
+        assert!(out.success && out.stdout_text() == "hi\n");
+        let _ = std::fs::remove_file(&marker);
     }
 }

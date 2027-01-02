@@ -75,24 +75,75 @@ pub struct ApmMcp {
     pub entry: Value,
 }
 
+/// Leading spaces on a YAML line.
+fn yaml_indent(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+/// Whether `code` (a YAML line with any trailing comment stripped) opens a block scalar
+/// (`|`, `>`, `|-`, `>+`, `|2-`, etc.) at a value position.
+fn opens_block_scalar(code: &str) -> bool {
+    let trimmed = code.trim_end();
+    let rest = if let Some((_, after)) = trimmed.rsplit_once(':') {
+        after.trim()
+    } else if let Some(after) = trimmed.trim_start().strip_prefix('-') {
+        after.trim()
+    } else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some('|' | '>') = chars.next() else {
+        return false;
+    };
+    let tail: String = chars.collect();
+    match tail.as_bytes() {
+        [] => true,
+        [b'+' | b'-'] => true,
+        [b'1'..=b'9'] => true,
+        [b'+' | b'-', b'1'..=b'9'] | [b'1'..=b'9', b'+' | b'-'] => true,
+        _ => false,
+    }
+}
+
 /// Reject YAML anchors and aliases (OpenAPM req-mf-020): `&name` and `*name` where a
-/// value starts, outside quotes and comments.
+/// value starts, outside quotes, comments, and block scalars.
 fn check_safe_yaml(text: &str) -> Result<()> {
+    let mut block_indent: Option<usize> = None;
     for (n, line) in text.lines().enumerate() {
+        if let Some(bi) = block_indent {
+            if line.trim().is_empty() || yaml_indent(line) > bi {
+                continue;
+            }
+            block_indent = None;
+        }
         let mut quote: Option<char> = None;
         let mut prev = ' ';
-        for c in line.chars() {
+        let mut comment_start = line.len();
+        let mut chars = line.char_indices().peekable();
+        while let Some((idx, c)) = chars.next() {
             match quote {
+                Some('"') if c == '\\' => {
+                    let _ = chars.next();
+                }
                 Some(q) if c == q => quote = None,
                 Some(_) => {}
-                None if c == '#' && (prev == ' ' || prev == '\t') => break,
+                None if c == '#' && (prev == ' ' || prev == '\t') => {
+                    comment_start = idx;
+                    break;
+                }
                 None if c == '"' || c == '\'' => quote = Some(c),
-                None if (c == '&' || c == '*') && matches!(prev, ' ' | '\t' | '[' | ',' | '{' | '-' | ':') => {
+                None if (c == '&' || c == '*')
+                    && matches!(prev, ' ' | '\t' | '[' | ',' | '{' | '-' | ':')
+                    && chars.peek().is_some_and(|&(_, next)| !next.is_whitespace() && !matches!(next, ',' | '[' | ']' | '{' | '}')) =>
+                {
                     return Err(err(format!("apm.yml line {}: YAML anchors and aliases ({c}…) aren't allowed", n + 1)));
                 }
                 None => {}
             }
             prev = c;
+        }
+        if opens_block_scalar(&line[..comment_start]) {
+            block_indent = Some(yaml_indent(line));
         }
     }
     Ok(())
@@ -567,7 +618,23 @@ fn pick_for(key: &str, reqs: &[Requirement], env: &Env) -> Result<Pick> {
             (None, None) => true,
         });
         if let (true, Some(c)) = (agrees, l.resolved_commit.clone().filter(|c| crate::fsutil::plain_token(c))) {
-            return Ok(Pick { commit: c, resolved_ref: l.resolved_ref.clone(), resolved_tag: l.resolved_tag.clone() });
+            let pick = Pick { commit: c, resolved_ref: l.resolved_ref.clone(), resolved_tag: l.resolved_tag.clone() };
+            if let Some(expected) = l.content_hash.as_deref().filter(|h| !h.is_empty()) {
+                let content = fetch_package(first, &pick, env)?;
+                let actual = if content.is_dir() {
+                    content_hash(&content)
+                } else {
+                    let bytes = std::fs::read(&content).map_err(|e| crate::error::io_at(&content, e))?;
+                    file_hash(&bytes)
+                };
+                if actual != expected {
+                    return Err(err(format!(
+                        "{key}@{}: content_hash mismatch (expected {expected} from apm.lock.yaml, got {actual})",
+                        crate::fsutil::prefix_chars(&pick.commit, 10)
+                    )));
+                }
+            }
+            return Ok(pick);
         }
     }
     let literals: Vec<&Requirement> = reqs.iter().filter(|r| r.source.reference.is_some() && r.source.constraint.is_none()).collect();
@@ -1232,7 +1299,7 @@ pub fn export(lock: &Lockfile, env: &Env, out: Option<&Path>, force: bool) -> Re
         };
         mcp_configs.insert(name, cfg);
     }
-    let version = if deps_out.iter().any(|d| d.constraint.is_some() || d.resolved_tag.is_some() && d.constraint.is_some()) { "2" } else { "1" };
+    let version = if deps_out.iter().any(|d| d.constraint.is_some()) { "2" } else { "1" };
     let doc = OutLock { lockfile_version: version.into(), dependencies: deps_out.clone(), mcp_servers: mcp_configs.keys().cloned().collect(), mcp_configs };
     let body = serde_norway::to_string(&doc).map_err(|e| err(format!("can't write apm.lock.yaml: {e}")))?;
     let text = format!("{EXPORT_HEADER} {} from harness.lock; edit harness.toml and re-export rather than editing this file\n{body}", env!("CARGO_PKG_VERSION"));
@@ -1347,6 +1414,12 @@ mod tests {
         assert!(parse_manifest("name: x\nversion: '1'\ndependencies:\n  mcp:\n    - name: y\n      registry: false\n").is_err());
         // a quoted ampersand isn't an anchor
         assert!(parse_manifest("name: \"a & b *c\"\nversion: '1' # &no\n").is_ok());
+        // markdown bullets and ampersands inside block scalars aren't anchors or aliases
+        assert!(parse_manifest("name: demo\nversion: '1.0'\ndescription: |\n  Features:\n  * bullet one\n  * *emphasis* & prose\n\n  * bullet two\n").is_ok());
+        // an anchor/alias after a block scalar ends is still rejected
+        assert!(parse_manifest("name: demo\nversion: '1.0'\ndescription: |-\n  * bullet\nbase: &b\n  x: 1\nother: *b\n").is_err());
+        // an anchor on the block scalar header line itself is rejected
+        assert!(parse_manifest("name: demo\nversion: '1.0'\ndescription: &d |\n  hello\n").is_err());
     }
 
     #[test]
@@ -1381,5 +1454,59 @@ mod tests {
         let b = ApmLocked { repo_url: "github.com/acme/skills".into(), virtual_path: Some("skills/sql".into()), ..Default::default() };
         assert_eq!(a.identity(), b.identity());
         assert_eq!(source_identity(&g).to_lowercase(), a.identity().replace("skills/sql", "skills/sql"));
+    }
+
+    #[test]
+    fn pick_for_verifies_apm_locked_content_hash() {
+        let base = std::env::temp_dir().join(format!("hlock-apm-pick-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("skills/s")).unwrap();
+        std::fs::write(repo.join("apm.yml"), "name: s\nversion: 1.0.0\n").unwrap();
+        std::fs::write(repo.join("skills/s/SKILL.md"), "hello\n").unwrap();
+        let sh_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "a")
+                .env("GIT_AUTHOR_EMAIL", "a@x")
+                .env("GIT_COMMITTER_NAME", "a")
+                .env("GIT_COMMITTER_EMAIL", "a@x")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        sh_git(&["init", "-q", "-b", "main"]);
+        sh_git(&["add", "-A"]);
+        sh_git(&["commit", "-q", "-m", "init"]);
+        let commit = sh_git(&["rev-parse", "HEAD"]);
+        let expected_hash = content_hash(&repo);
+
+        let g = match deps::parse(&format!("git+file://{}", repo.display()), Kind::Package).unwrap() {
+            Source::Git(g) => g,
+            _ => unreachable!(),
+        };
+        let key = source_identity(&g);
+        let reqs = vec![Requirement { source: g, chain: vec!["s".into()] }];
+        let project = base.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let ctx = crate::profiles::Ctx { home: base.clone(), cwd: project.clone(), env: BTreeMap::new(), path: Vec::new() };
+        let reg = crate::profiles::Registry::builtin();
+        let profile = reg.require_harness("claude-code").unwrap();
+
+        // matching content_hash succeeds
+        let mut apm_locked = BTreeMap::new();
+        apm_locked.insert(key.clone(), ApmLocked { resolved_commit: Some(commit.clone()), content_hash: Some(expected_hash), ..Default::default() });
+        let env = Env { project: project.clone(), ctx: &ctx, profile, refs: std::sync::Mutex::new(BTreeMap::new()), apm_locked, owned: BTreeSet::new() };
+        assert_eq!(pick_for(&key, &reqs, &env).unwrap().commit, commit);
+
+        // mismatched content_hash fails closed
+        let mut bad_locked = BTreeMap::new();
+        bad_locked.insert(key.clone(), ApmLocked { resolved_commit: Some(commit), content_hash: Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into()), ..Default::default() });
+        let bad_env = Env { project, ctx: &ctx, profile, refs: std::sync::Mutex::new(BTreeMap::new()), apm_locked: bad_locked, owned: BTreeSet::new() };
+        let e = pick_for(&key, &reqs, &bad_env).unwrap_err().to_string();
+        assert!(e.contains("content_hash mismatch"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -34,6 +34,8 @@ ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
 KEY_VARS = {"anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"), "openai": ("OPENAI_API_KEY", "OPENAI_BASE_URL")}
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
               "transfer-encoding", "upgrade", "host", "content-length"}
+ALLOWED_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS"})
+MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
 def _credential_header(name: str) -> bool:
@@ -65,13 +67,14 @@ class Proxy:
             def log_message(self, fmt, *args):  # never headers or bodies: method, path, status
                 proxy._log(f"{self.command} {self.path.split('?', 1)[0]!r} {args[1] if len(args) > 1 else ''}")
 
-            def do_CONNECT(self):
-                self.send_error(405, "CONNECT isn't allowed")
+            def _method_not_allowed(self):
+                self.send_error(405, f"{self.command} isn't allowed")
 
             def _handle(self):
                 proxy._forward(self)
 
-            do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _handle
+            do_GET = do_POST = do_HEAD = do_OPTIONS = _handle
+            do_CONNECT = do_PUT = do_DELETE = do_PATCH = _method_not_allowed
 
         self.server = ThreadingHTTPServer((host, 0), Handler)
         self.server.daemon_threads = True
@@ -112,6 +115,8 @@ class Proxy:
         return hmac.compare_digest(given.encode(), self.token.encode())
 
     def _forward(self, h: BaseHTTPRequestHandler) -> None:
+        if h.command not in ALLOWED_METHODS:
+            return h.send_error(405, f"{h.command} isn't allowed")
         target = h.path
         # origin-form only: an absolute URI or a Host header never picks the upstream
         if not target.startswith("/"):
@@ -130,7 +135,23 @@ class Proxy:
             return h.send_error(401, "bad session token")
         if "chunked" in (h.headers.get("transfer-encoding") or "").lower():
             return h.send_error(411, "send a Content-Length")
-        n = int(h.headers.get("content-length") or 0)
+        cl_headers = h.headers.get_all("content-length") or []
+        if len(cl_headers) > 1:
+            return h.send_error(400, "multiple Content-Length headers aren't allowed")
+        if cl_headers:
+            raw_len = cl_headers[0].strip()
+            if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+                return h.send_error(400, "invalid Content-Length")
+            try:
+                n = int(raw_len)
+            except ValueError:
+                return h.send_error(400, "invalid Content-Length")
+        else:
+            n = 0
+        if n < 0:
+            return h.send_error(400, "invalid Content-Length")
+        if n > MAX_BODY_BYTES:
+            return h.send_error(413, f"request body exceeds {MAX_BODY_BYTES} bytes")
         body = h.rfile.read(n) if n else None
         headers = {k: v for k, v in h.headers.items() if k.lower() not in HOP_BY_HOP and not _credential_header(k)}
         key_header = ROUTES[route][1]
@@ -210,7 +231,7 @@ def approve_claude_key(root: str | os.PathLike, token: str) -> None:
 def image_labels(image: str) -> dict[str, str] | None:
     """The image's labels, or None when it isn't here (not pulled yet) or Docker can't say."""
     try:
-        out = subprocess.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", image],
+        out = subprocess.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}", "--", image],
                              capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None

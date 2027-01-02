@@ -169,10 +169,14 @@ class Mine(Optimizer):
 
 def test_an_optimizer_whose_edit_copies_the_pack_is_dropped(project, monkeypatch):
     path, _ = project
+    monkeypatch.setenv("HLOCK_HOME", str(path / ".hlock-home"))
     (path / "mine_opt.py").write_text(OPTIMIZER)
     monkeypatch.setenv("PYTHONPATH", str(path))
     with open(path / "harness.toml", "a") as f:
         f.write('\n[optimizers.mine]\npython = "mine_opt:Mine"\n')
+    with pytest.raises(hlock.AuditError, match="untrusted optimizer"):
+        hlock.tune(backend="local", depth="prompt", max_trials=2, optimizer="mine")
+    assert hlock.trust_approve(manifest=str(path / "harness.toml")) >= 1
     report = json.loads(hlock.tune(backend="local", depth="prompt", max_trials=2, optimizer="mine"))["report"]
     assert any("dropped the edit to instructions/AGENTS.md" in n and "say_3" in n for n in report["notes"])
     d = tune_lock(path)

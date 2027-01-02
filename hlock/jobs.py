@@ -26,11 +26,11 @@ import hashlib
 import json
 import os
 import secrets
-import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,9 +64,28 @@ def jobs_dir(root: str | Path) -> Path:
 
 
 def _write(job_dir: Path, job: dict) -> None:
-    tmp = job_dir / "job.json.tmp"
-    tmp.write_text(json.dumps(job, indent=2) + "\n")
-    os.replace(tmp, job_dir / "job.json")
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=job_dir,
+            prefix="job.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            os.chmod(tmp_path, 0o600)
+            f.write(json.dumps(job, indent=2) + "\n")
+            f.flush()
+        os.replace(tmp_path, job_dir / "job.json")
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _read(job_dir: Path) -> dict:
@@ -84,6 +103,52 @@ def _alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+    return True
+
+
+def _matches_job_process(pid: int, job_dir: Path) -> bool:
+    """Best-effort check that ``pid`` still refers to this job's process group leader."""
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            if os.getpgid(pid) != pid:
+                return False
+        except OSError:
+            return False
+    proc_dir = Path("/proc") / str(pid)
+    if proc_dir.is_dir():
+        try:
+            stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                rest = stat_text[rparen + 1:].lstrip()
+                if rest and rest[0] in ("Z", "X", "x"):
+                    return False
+        except OSError:
+            return False
+        try:
+            raw_cmd = (proc_dir / "cmdline").read_bytes()
+        except OSError:
+            return False
+        args = [a.decode("utf-8", errors="replace") for a in raw_cmd.split(b"\x00") if a]
+        if not args:
+            return False
+        if "hlock.jobs" in args:
+            targets = {str(job_dir), str(job_dir.resolve())}
+            for a in args:
+                if a in targets:
+                    return True
+                try:
+                    if str(Path(a).resolve()) in targets:
+                        return True
+                except OSError:
+                    continue
+            return False
+        exe = Path(args[0]).name.lower()
+        py_name = Path(sys.executable).name.lower()
+        if "python" not in exe and exe != py_name:
+            return False
     return True
 
 
@@ -167,9 +232,14 @@ def submit(manifest: str | Path, *, lock: str | Path, options: dict, cwd: str | 
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
         kwargs["start_new_session"] = True  # survive the terminal closing
-    with open(job_dir / LOG, "ab") as log:
+    log_flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    log_fd = os.open(job_dir / LOG, log_flags, 0o600)
+    with os.fdopen(log_fd, "ab") as log:
         proc = subprocess.Popen([sys.executable, "-m", "hlock.jobs", str(job_dir)], stdout=log, **kwargs)
-    (job_dir / "pid").write_text(f"{proc.pid}\n")
+    pid_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    pid_fd = os.open(job_dir / "pid", pid_flags, 0o600)
+    with os.fdopen(pid_fd, "w", encoding="utf-8") as pid_file:
+        pid_file.write(f"{proc.pid}\n")
     job["dir"] = str(job_dir)
     job["pid"] = proc.pid
     return job
@@ -263,11 +333,20 @@ def fetch(root: str | Path, ref: str | None, out: str | Path, apply: bool = Fals
         detail = f": {job['error']}" if job.get("error") else ""
         raise JobError(f"tune job {job['id']} is {job['status']}{detail}")
     src = Path(job["result"])
+    if src.is_symlink():
+        raise JobError(f"tune job {job['id']} result {src} is a symlink")
     if not src.is_file():
         raise JobError(f"tune job {job['id']} has no result at {src}")
     out = Path(out)
+    if out.is_symlink():
+        raise JobError(f"refusing to overwrite symlink at {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, out)
+    src_fd = os.open(src, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(src_fd, "rb") as sf:
+        data = sf.read()
+    out_fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    with os.fdopen(out_fd, "wb") as df:
+        df.write(data)
     lock = Path(job["lock"])
     job["base_changed"] = _digest(lock) != job.get("base_lock_digest")
     if apply:
@@ -290,7 +369,7 @@ def cancel(root: str | Path, ref: str) -> dict:
     pid = _pid(job_dir)
     if job.get("host") != socket.gethostname():
         raise JobError(f"tune job {job['id']} runs on {job['host']}; cancel it there")
-    if pid is not None and _alive(pid):
+    if pid is not None and _alive(pid) and _matches_job_process(pid, job_dir):
         try:
             if os.name == "nt":
                 os.kill(pid, signal.SIGTERM)

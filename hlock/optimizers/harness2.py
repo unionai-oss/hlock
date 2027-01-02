@@ -142,8 +142,23 @@ def tree_to_bundle(tree: dict[str, str], seed: Path, out: Path, substrate: str) 
     may_add = set(spec.get("may_add") or [])
     changed: set[str] = set()
 
+    out_resolved = out.resolve()
+
     def put(rel: str, text: str) -> None:
-        p = out / rel
+        if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+            raise OptimizerError(f"unsafe bundle path {rel!r}: must be a relative path inside the bundle")
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise OptimizerError(f"unsafe bundle path {rel!r}: must be a relative path inside the bundle")
+        cur = out
+        for part in rel_path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise OptimizerError(f"unsafe bundle path {rel!r}: symlink inside bundle")
+        p = out / rel_path
+        dest = p.resolve()
+        if dest == out_resolved or not dest.is_relative_to(out_resolved):
+            raise OptimizerError(f"unsafe bundle path {rel!r}: resolves outside bundle")
         old = p.read_text() if p.is_file() else None
         if old != text:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -174,13 +189,15 @@ def tree_to_bundle(tree: dict[str, str], seed: Path, out: Path, substrate: str) 
     for rel, text in tree.items():
         if rel.startswith(skill_root):
             name, _, sub = rel[len(skill_root):].partition("/")
-            if name in names or "skill" in may_add:
+            if name and sub and (name in names or "skill" in may_add):
                 put(f"skills/{name}/{sub}", back(text))
         elif rel.startswith("sub_agents/") and rel.endswith("/AGENT.md"):
-            name = rel.split("/")[1]
-            existing = next((c for c in spec["components"] if c["kind"] == "subagent" and c["name"] == name), None)
-            if existing or "subagent" in may_add:
-                put(existing["id"] if existing else f"subagents/{name}.md", back(text))
+            parts = rel.split("/")
+            if len(parts) == 3:
+                name = parts[1]
+                existing = next((c for c in spec["components"] if c["kind"] == "subagent" and c["name"] == name), None)
+                if existing or "subagent" in may_add:
+                    put(existing["id"] if existing else f"subagents/{name}.md", back(text))
         elif rel.startswith("scripts/") and H2_SCRIPT.match(Path(rel).name):
             name = Path(rel).name
             existing = any(c["kind"] == "script" and c["name"] == name for c in spec["components"])
@@ -194,8 +211,23 @@ def tree_to_bundle(tree: dict[str, str], seed: Path, out: Path, substrate: str) 
     return sorted(changed)
 
 
+def _check_python_trust(opts: dict) -> None:
+    """Require trust approval for a manifest-specified ``options.python`` interpreter."""
+    try:
+        from hlock._hlock import trust_require_executable
+    except ImportError:
+        return
+    try:
+        trust_require_executable("optimizer", "harness2", None, None, json.dumps(opts))
+    except ValueError as exc:
+        raise OptimizerError(str(exc)) from exc
+
+
 def _python(opts: dict) -> str:
-    py = opts.get("python") or os.environ.get("HARNESS2_PYTHON")
+    if opts.get("python"):
+        _check_python_trust(opts)
+        return os.path.expanduser(opts["python"])
+    py = os.environ.get("HARNESS2_PYTHON")
     if not py:
         raise OptimizerError("the harness2 optimizer needs Harness²'s Python: set [optimizers.harness2] options.python "
                            "or HARNESS2_PYTHON to the interpreter it's installed in (see its setup guide)")
@@ -207,6 +239,10 @@ class Harness2Optimizer(Optimizer):
 
     name = "harness2"
     about = "Harness² (google-research/harness2), run as a black box in its own environment"
+
+    def __init__(self, *, proposer: str | None = None, launcher: str | None = None):
+        self._proposer = proposer
+        self._launcher = launcher
 
     def optimize(self, request: dict) -> dict:
         from hlock.optimize import BudgetExhausted, Session
@@ -237,13 +273,21 @@ class Harness2Optimizer(Optimizer):
             "mode": opts.get("mode") or "parallel",
             "timeout": int(opts.get("timeout") or 1800),
         }
-        for key in ("proposer", "launcher", "channel"):  # test seams
-            if opts.get(key):
-                job[key] = opts[key]
+        if opts.get("channel"):
+            job["channel"] = opts["channel"]
+        # Test seams are only accepted from Python constructor arguments, never from manifest options.
+        env = os.environ.copy()
+        env.pop("HLOCK_HARNESS2_ALLOW_SEAMS", None)
+        if self._proposer:
+            job["proposer"] = self._proposer
+            env["HLOCK_HARNESS2_ALLOW_SEAMS"] = "1"
+        if self._launcher:
+            job["launcher"] = self._launcher
+            env["HLOCK_HARNESS2_ALLOW_SEAMS"] = "1"
         (ws / "job.json").write_text(json.dumps(job, indent=2))
         result_path = ws / "result.json"
         argv = [_python(opts), str(RUNNER), str(ws / "job.json"), str(result_path)]
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr, check=False)
+        proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr, check=False)
         if proc.returncode != 0 or not result_path.is_file():
             raise OptimizerError(f"Harness² failed (exit {proc.returncode}); its log is above, and its runs are in {ws / 'h2'}")
         result = json.loads(result_path.read_text())

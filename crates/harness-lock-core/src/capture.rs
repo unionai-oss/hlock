@@ -756,31 +756,100 @@ fn expand_pattern(pat: &str, root: &Path, ctx: &Ctx) -> String {
 }
 
 /// Glob match over a path: `*` and `?` stay within one segment, `**` crosses segments
-/// (and `**/` also matches no directory at all).
+/// (and `**/` also matches no directory at all). Uses iterative DP in O(|pat| * |text|)
+/// time so pathological wildcard patterns cannot trigger exponential backtracking.
 fn glob_match(pat: &[u8], text: &[u8]) -> bool {
-    match pat.first() {
-        None => text.is_empty(),
-        Some(b'*') if pat.get(1) == Some(&b'*') => {
-            let rest = &pat[2..];
-            if rest.first() == Some(&b'/') && glob_match(&rest[1..], text) {
-                return true;
-            }
-            (0..=text.len()).any(|i| glob_match(rest, &text[i..]))
-        }
-        Some(b'*') => {
-            for i in 0..=text.len() {
-                if glob_match(&pat[1..], &text[i..]) {
-                    return true;
-                }
-                if i < text.len() && text[i] == b'/' {
-                    break;
-                }
-            }
-            false
-        }
-        Some(b'?') => text.first().is_some_and(|c| *c != b'/') && glob_match(&pat[1..], &text[1..]),
-        Some(c) => text.first() == Some(c) && glob_match(&pat[1..], &text[1..]),
+    enum Tok {
+        Literal(u8),
+        AnyChar,
+        Star,
+        DoubleStar,
+        DoubleStarSlash,
     }
+    let mut toks = Vec::with_capacity(pat.len());
+    let mut i = 0;
+    while i < pat.len() {
+        if pat[i] == b'*' && pat.get(i + 1) == Some(&b'*') {
+            if pat.get(i + 2) == Some(&b'/') {
+                toks.push(Tok::DoubleStarSlash);
+                i += 3;
+            } else {
+                toks.push(Tok::DoubleStar);
+                i += 2;
+            }
+        } else if pat[i] == b'*' {
+            toks.push(Tok::Star);
+            i += 1;
+        } else if pat[i] == b'?' {
+            toks.push(Tok::AnyChar);
+            i += 1;
+        } else {
+            toks.push(Tok::Literal(pat[i]));
+            i += 1;
+        }
+    }
+    let n = text.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+    for tok in toks {
+        next.fill(false);
+        match tok {
+            Tok::Literal(b) => {
+                for j in 0..n {
+                    if dp[j] && text[j] == b {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::AnyChar => {
+                for j in 0..n {
+                    if dp[j] && text[j] != b'/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Star => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                    if j < n && text[j] == b'/' {
+                        active = false;
+                    }
+                }
+            }
+            Tok::DoubleStar => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                }
+            }
+            Tok::DoubleStarSlash => {
+                let mut active = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        active = true;
+                    }
+                    if active && j < n && text[j] == b'/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+    dp[n]
 }
 
 /// Files under `dir` (sorted, relative), skipping VCS metadata and OS litter.
@@ -2119,9 +2188,12 @@ fn write_vendor_dir(vdir: &Path, prefix: &str, files: &[VendorFile]) -> Result<(
     }
     let parent = vdir.parent().ok_or_else(|| Error::Lockfile(format!("{} has no parent directory", vdir.display())))?;
     std::fs::create_dir_all(parent)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let name = vdir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let new = parent.join(format!(".{name}.hlock-new-{}", std::process::id()));
-    let old = parent.join(format!(".{name}.hlock-old-{}", std::process::id()));
+    let new = parent.join(format!(".{name}.hlock-new-{}-{seq}", std::process::id()));
+    let old = parent.join(format!(".{name}.hlock-old-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&new);
     let written = (|| -> Result<()> {
         std::fs::create_dir(&new)?;
@@ -2355,6 +2427,14 @@ mod tests {
         assert!(m("/h/**/SKILL.md", "/h/SKILL.md") && m("/h/**/SKILL.md", "/h/a/b/SKILL.md"));
         assert!(m("/h/.claude/CLAUDE.?d", "/h/.claude/CLAUDE.md") && !m("/h/x?y", "/h/x/y"));
         assert!(!m("/h/.claude/skills/review-*", "/h/.claude/skills/write-tests"));
+        // pathological backtracking patterns finish in linear time
+        let star_pat = "*a".repeat(30) + "b";
+        let star_txt = "a".repeat(60);
+        assert!(!m(&star_pat, &star_txt));
+        let dstar_pat = "**/".repeat(25) + "b";
+        let dstar_txt = "a/".repeat(40) + "c";
+        assert!(!m(&dstar_pat, &dstar_txt));
+        assert!(m("**/a", "/a") && m("**/a", "a"));
     }
 
     #[test]

@@ -641,9 +641,9 @@ pub fn tag_versions<'a>(tags: impl IntoIterator<Item = &'a String> + Clone, pack
 /// How long one git command may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Run git in `dir`, never prompting, with only plain transports allowed. `extra` adds
-/// `-c` settings (the credentialed remote URL, which is never written to disk).
-fn git_in(dir: &Path, extra: &[(&str, &str)], args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+/// Run git in `dir`, never prompting, with only allowed transports. Credentials come
+/// through `auth` (a private `0600` file in a `0700` dir via `GIT_CONFIG_*`), never `argv`.
+fn git_in(dir: &Path, extra: &[(&str, &str)], args: &[&str], env: &[(&str, &Path)], protocols: &str, auth: &crate::pull::GitAuth) -> Result<String> {
     let mut cmd = Command::new("git");
     for (k, v) in extra {
         cmd.arg("-c").arg(format!("{k}={v}"));
@@ -652,14 +652,15 @@ fn git_in(dir: &Path, extra: &[(&str, &str)], args: &[&str], env: &[(&str, &Path
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         // no transport helpers (`ext::`, `fd::`) from a source someone else wrote
-        .env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
+        .env("GIT_ALLOW_PROTOCOL", protocols)
         .stdin(Stdio::null());
+    auth.apply(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }
     let out = crate::process::run(cmd, &crate::process::Limits::timeout(GIT_TIMEOUT)).map_err(|e| err(format!("can't run git: {e} (dependencies need git on PATH)")))?;
     if !out.success {
-        let why = if out.timed_out { format!("timed out after {}s", GIT_TIMEOUT.as_secs()) } else { crate::pull::redact_urls(out.stderr_text().trim()) };
+        let why = if out.timed_out { format!("timed out after {}s", GIT_TIMEOUT.as_secs()) } else { auth.redact(out.stderr_text().trim()) };
         return Err(err(format!("git {} failed: {why}", args.iter().find(|a| !a.starts_with('-')).unwrap_or(&""))));
     }
     Ok(out.stdout_text().trim().to_string())
@@ -671,7 +672,7 @@ pub fn cache_root() -> PathBuf {
 }
 
 /// The cached bare repository for a remote, created on first use. Its `origin` is the
-/// URL without credentials; [`remote_override`] supplies the credentialed one per call.
+/// URL without credentials; [`crate::pull::GitAuth`] supplies credentials per call.
 fn cache_repo(g: &GitSource) -> Result<PathBuf> {
     let norm = g.url.trim_end_matches('/').trim_end_matches(".git").to_lowercase();
     let tail: Vec<&str> = norm.rsplit(['/', ':']).take(2).collect();
@@ -679,19 +680,17 @@ fn cache_repo(g: &GitSource) -> Result<PathBuf> {
     let dir = cache_root().join(format!("{label}-{}", &crate::hash::sha256_hex(norm.as_bytes())[..12]));
     if !dir.join("HEAD").is_file() {
         std::fs::create_dir_all(&dir).map_err(|e| crate::error::io_at(&dir, e))?;
-        git_in(&dir, &[], &["init", "-q", "--bare"], &[])?;
-        git_in(&dir, &[], &["remote", "add", "--", "origin", &g.url], &[])?;
+        let protocols = crate::pull::git_protocols_for(&g.url, true);
+        let auth = crate::pull::GitAuth::none();
+        git_in(&dir, &[], &["init", "-q", "--bare"], &[], protocols, &auth)?;
+        git_in(&dir, &[], &["remote", "add", "--", "origin", &g.url], &[], protocols, &auth)?;
     }
     Ok(dir)
 }
 
-/// `-c remote.origin.url=…` with credentials, when the source has them.
-fn remote_override(g: &GitSource) -> Vec<(&'static str, &str)> {
-    if g.fetch_url != g.url && !g.fetch_url.is_empty() {
-        vec![("remote.origin.url", g.fetch_url.as_str())]
-    } else {
-        Vec::new()
-    }
+fn git_auth_for(g: &GitSource) -> Result<(&'static str, crate::pull::GitAuth)> {
+    let fetch_url = if g.fetch_url.is_empty() { &g.url } else { &g.fetch_url };
+    Ok((crate::pull::git_protocols_for(fetch_url, true), crate::pull::GitAuth::for_url(fetch_url)?))
 }
 
 /// What a remote advertises: its default branch, branches and tags (tags peeled to commits).
@@ -707,7 +706,8 @@ pub struct RemoteRefs {
 /// `git ls-remote --symref` for a source: one round trip, nothing cloned.
 pub fn ls_remote(g: &GitSource) -> Result<RemoteRefs> {
     let tmp = std::env::temp_dir();
-    let out = git_in(&tmp, &[], &["ls-remote", "--symref", "--", &g.fetch_url], &[]).map_err(|e| err(format!("can't list {}: {e}\nif the repository is private, check that `git ls-remote {}` works", g.url, g.url)))?;
+    let (protocols, auth) = git_auth_for(g)?;
+    let out = git_in(&tmp, &[], &["ls-remote", "--symref", "--", &g.url], &[], protocols, &auth).map_err(|e| err(format!("can't list {}: {e}\nif the repository is private, check that `git ls-remote {}` works", g.url, g.url)))?;
     Ok(parse_ls_remote(&out))
 }
 
@@ -806,8 +806,8 @@ pub fn pick(g: &GitSource, refs: &RemoteRefs) -> Result<Pick> {
 /// Make sure the cache has `commit` (fetching `refname`, else the commit itself, else
 /// every branch and tag), shallowly and without blobs: files are fetched when read.
 fn ensure_commit(repo: &Path, g: &GitSource, commit: &str, refname: Option<&str>) -> Result<()> {
-    let extra = remote_override(g);
-    let has = |repo: &Path| git_in(repo, &extra, &["cat-file", "-e", &format!("{commit}^{{commit}}")], &[]).is_ok();
+    let (protocols, auth) = git_auth_for(g)?;
+    let has = |repo: &Path| git_in(repo, &[], &["cat-file", "-e", &format!("{commit}^{{commit}}")], &[], protocols, &auth).is_ok();
     if has(repo) {
         return Ok(());
     }
@@ -819,7 +819,7 @@ fn ensure_commit(repo: &Path, g: &GitSource, commit: &str, refname: Option<&str>
     attempts.push(vec!["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", "--", commit]);
     attempts.push(vec!["fetch", "-q", "--filter=blob:none", "origin", "--", "+refs/heads/*:refs/hlock/heads/*", "+refs/tags/*:refs/tags/*"]);
     for args in attempts {
-        match git_in(repo, &extra, &args, &[]) {
+        match git_in(repo, &[], &args, &[], protocols, &auth) {
             Ok(_) if has(repo) => return Ok(()),
             Ok(_) => {}
             Err(e) => last = Some(e),
@@ -829,22 +829,60 @@ fn ensure_commit(repo: &Path, g: &GitSource, commit: &str, refname: Option<&str>
     Err(err(format!("{} has no commit {commit}{why}", g.url)))
 }
 
+/// Verify that `clone_root` and every path component of `subpath` under it are not
+/// symlinks (via `symlink_metadata`), and that the canonicalized path stays inside
+/// the canonicalized `clone_root`.
+fn check_exported_subpath(clone_root: &Path, subpath: Option<&str>, label: &str) -> Result<PathBuf> {
+    let root_meta = std::fs::symlink_metadata(clone_root).map_err(|e| crate::error::io_at(clone_root, e))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(err(format!("{label}: export root is a symlink or not a directory; refusing to use it")));
+    }
+    let canon_root = std::fs::canonicalize(clone_root).map_err(|e| crate::error::io_at(clone_root, e))?;
+    let Some(sub) = subpath else {
+        return Ok(clone_root.to_path_buf());
+    };
+    if !safe_rel(sub) {
+        return Err(err(format!("{label}: {sub:?} isn't a path inside the repository")));
+    }
+    let mut cur = clone_root.to_path_buf();
+    for comp in Path::new(sub).components() {
+        match comp {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).map_err(|e| crate::error::io_at(&cur, e))?;
+                if meta.file_type().is_symlink() {
+                    let rel = cur.strip_prefix(clone_root).unwrap_or(&cur);
+                    return Err(err(format!("{label}: {} is a symlink inside the repository; refusing to follow it", rel.display())));
+                }
+            }
+            _ => return Err(err(format!("{label}: {sub:?} isn't a path inside the repository"))),
+        }
+    }
+    let canon_out = std::fs::canonicalize(&cur).map_err(|e| crate::error::io_at(&cur, e))?;
+    if !canon_out.starts_with(&canon_root) {
+        return Err(err(format!("{label}: {sub:?} escapes the repository root; refusing to use it")));
+    }
+    Ok(cur)
+}
+
 /// Check out `subpath` (or everything) of `commit` from the cache into `dest`.
 fn export(repo: &Path, g: &GitSource, commit: &str, dest: &Path) -> Result<PathBuf> {
-    let extra = remote_override(g);
+    let (protocols, auth) = git_auth_for(g)?;
     let what = g.subpath.as_deref().unwrap_or(".");
     if let Some(sub) = &g.subpath {
-        git_in(repo, &extra, &["cat-file", "-e", &format!("{commit}:{sub}")], &[]).map_err(|_| err(format!("{}@{} has no {sub}", g.url, crate::fsutil::prefix_chars(commit, 10))))?;
+        git_in(repo, &[], &["cat-file", "-e", &format!("{commit}:{sub}")], &[], protocols, &auth).map_err(|_| err(format!("{}@{} has no {sub}", g.url, crate::fsutil::prefix_chars(commit, 10))))?;
     }
     std::fs::create_dir_all(dest)?;
     let index = dest.with_extension("index");
     let work = format!("--work-tree={}", dest.display());
     let gitdir = format!("--git-dir={}", repo.display());
-    // a throwaway index, so concurrent exports from one cache don't share one
-    let r = git_in(repo, &extra, &[&gitdir, &work, "checkout", "-q", commit, "--", what], &[("GIT_INDEX_FILE", &index)]);
+    // a throwaway index, so concurrent exports from one cache don't share one;
+    // disable git symlink materialization so checked-out repos can't plant symlinks
+    let r = git_in(repo, &[("core.symlinks", "false")], &[&gitdir, &work, "checkout", "-q", commit, "--", what], &[("GIT_INDEX_FILE", &index)], protocols, &auth);
     let _ = std::fs::remove_file(&index);
     r?;
-    Ok(if what == "." { dest.to_path_buf() } else { dest.join(what) })
+    check_exported_subpath(dest, g.subpath.as_deref(), &g.url)
 }
 
 // --------------------------------------------------------------------------- //
@@ -927,7 +965,7 @@ impl Scratch {
         static N: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let p = std::env::temp_dir().join(format!("hlock-{tag}-{}-{nanos}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir(&p).map_err(|e| crate::error::io_at(&p, e))?;
+        crate::pull::create_private_dir(&p).map_err(|e| crate::error::io_at(&p, e))?;
         Ok(Scratch(p))
     }
 }
@@ -948,7 +986,9 @@ pub fn fetch_git(project: &Path, g: &GitSource, commit: &str, refname: Option<&s
     let repo = cache_repo(g)?;
     ensure_commit(&repo, g, commit, refname)?;
     let scratch = Scratch::new("dep")?;
-    let out = export(&repo, g, commit, &scratch.0.join("tree"))?;
+    let tree_root = scratch.0.join("tree");
+    let _out = export(&repo, g, commit, &tree_root)?;
+    let out = check_exported_subpath(&tree_root, g.subpath.as_deref(), &g.url)?;
     let (digest, path) = store(project, &out)?;
     if let Some(want) = expect {
         if want != digest {
@@ -962,8 +1002,8 @@ pub fn fetch_git(project: &Path, g: &GitSource, commit: &str, refname: Option<&s
 pub fn read_git_file(g: &GitSource, commit: &str, refname: Option<&str>, rel: &str) -> Result<Option<String>> {
     let repo = cache_repo(g)?;
     ensure_commit(&repo, g, commit, refname)?;
-    let extra = remote_override(g);
-    match git_in(&repo, &extra, &["cat-file", "-p", &format!("{commit}:{rel}")], &[]) {
+    let (protocols, auth) = git_auth_for(g)?;
+    match git_in(&repo, &[], &["cat-file", "-p", &format!("{commit}:{rel}")], &[], protocols, &auth) {
         Ok(text) => Ok(Some(text)),
         Err(_) => Ok(None),
     }
@@ -973,11 +1013,37 @@ pub fn read_git_file(g: &GitSource, commit: &str, refname: Option<&str>, rel: &s
 // Package indexes (MCP servers)
 // --------------------------------------------------------------------------- //
 
+fn check_http_json_url(url: &str) -> Result<bool> {
+    let u = url.trim();
+    let (https_only, rest) = if let Some(r) = u.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = u.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(err(format!("{:?} must use https://", crate::pull::strip_credentials(u))));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (hostname, _) = crate::registry::parse_host_port(host_port)
+        .ok_or_else(|| err(format!("{:?} isn't a valid HTTP(S) URL", crate::pull::strip_credentials(u))))?;
+    if !https_only && !matches!(hostname.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(err(format!("{:?} uses plain http; https is required (http is allowed only for localhost)", crate::pull::strip_credentials(u))));
+    }
+    Ok(https_only)
+}
+
 fn http_json(url: &str) -> Result<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).build().into();
-    let mut resp = agent.get(url).call().map_err(|e| err(format!("can't read {url}: {e}")))?;
-    let text = resp.body_mut().read_to_string().map_err(|e| err(format!("can't read {url}: {e}")))?;
-    serde_json::from_str(&text).map_err(|e| err(format!("{url} isn't JSON: {e}")))
+    let https_only = check_http_json_url(url)?;
+    let shown = crate::pull::strip_credentials(url);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(https_only)
+        .proxy(ureq::Proxy::try_from_env())
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .into();
+    let mut resp = agent.get(url).call().map_err(|e| err(format!("can't read {shown}: {e}")))?;
+    let text = resp.body_mut().read_to_string().map_err(|e| err(format!("can't read {shown}: {e}")))?;
+    serde_json::from_str(&text).map_err(|e| err(format!("{shown} isn't JSON: {e}")))
 }
 
 /// The newest version of `versions` in `range` (or `latest` without one), skipping
@@ -1588,7 +1654,7 @@ pub fn set_aside(path: &Path, project: &Path) -> Result<PathBuf> {
             return Ok(dest);
         }
         let is_real_dir = meta.is_dir();
-        crate::fsutil::copy_tree(path, &dest)?;
+        copy_tree_preserving_symlinks(path, &dest)?;
         if is_real_dir {
             std::fs::remove_dir_all(path).map_err(|e| crate::error::io_at(path, e))?;
         } else {
@@ -1598,8 +1664,8 @@ pub fn set_aside(path: &Path, project: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Move the symlink `link` to `dest` across filesystems: recreate it there, then remove it.
-fn move_symlink(link: &Path, dest: &Path) -> Result<()> {
+/// Recreate symlink `link` at `dest` without following its target.
+fn copy_symlink(link: &Path, dest: &Path) -> Result<()> {
     let target = std::fs::read_link(link).map_err(|e| crate::error::io_at(link, e))?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, dest).map_err(|e| crate::error::io_at(dest, e))?;
@@ -1610,6 +1676,39 @@ fn move_symlink(link: &Path, dest: &Path) -> Result<()> {
         let made = if dir { std::os::windows::fs::symlink_dir(&target, dest) } else { std::os::windows::fs::symlink_file(&target, dest) };
         made.map_err(|e| crate::error::io_at(dest, e))?;
     }
+    Ok(())
+}
+
+/// Copy `from` to `to` for set-aside backups, preserving symlinks as symlinks at every
+/// level without following them.
+fn copy_tree_preserving_symlinks(from: &Path, to: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(from).map_err(|e| crate::error::io_at(from, e))?;
+    if meta.file_type().is_symlink() {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+        }
+        return copy_symlink(from, to);
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|e| crate::error::io_at(to, e))?;
+        for entry in std::fs::read_dir(from).map_err(|e| crate::error::io_at(from, e))? {
+            let entry = entry.map_err(|e| crate::error::io_at(from, e))?;
+            copy_tree_preserving_symlinks(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+        }
+        std::fs::copy(from, to).map_err(|e| crate::error::io_at(to, e))?;
+    }
+    Ok(())
+}
+
+/// Move the symlink `link` to `dest` across filesystems: recreate it there, then remove it.
+fn move_symlink(link: &Path, dest: &Path) -> Result<()> {
+    copy_symlink(link, dest)?;
     std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link)).map_err(|e| crate::error::io_at(link, e))
 }
 
@@ -1725,8 +1824,21 @@ pub fn install(r: &mut Resolved, env: &Env) -> Result<Installed> {
     Ok(out)
 }
 
+fn validate_plugin_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+        || !plain_token(name)
+    {
+        return Err(err(format!("plugin name {name:?} isn't valid (must not be empty, start with '-', or contain path separators or control characters)")));
+    }
+    Ok(())
+}
+
 /// Install a plugin through the harness's own CLI, then read back what it installed.
 fn install_plugin(n: &mut Native, profile: &HarnessProfile, ctx: &Ctx) -> Result<String> {
+    validate_plugin_name(&n.name)?;
     if profile.id != "claude-code" {
         return Err(err(format!("hlock installs plugins for Claude Code only; {} isn't supported yet", profile.name)));
     }
@@ -1775,7 +1887,8 @@ pub fn fetch_locked(e: &Entry, project: &Path, ctx: &Ctx) -> Result<PathBuf> {
         }
         Source::Path { path, .. } => {
             let abs = ctx.expand(&path, None);
-            if let (Some(want), Ok(have)) = (digest, content_digest(&abs)) {
+            if let Some(want) = digest {
+                let have = content_digest(&abs).map_err(|io_err| err(format!("{} {}: can't verify {path}: {io_err}", e.kind(), e.name())))?;
                 if want != have {
                     return Err(err(format!("{} {}: {path} has changed since it was locked", e.kind(), e.name())));
                 }
@@ -2528,6 +2641,7 @@ fn uninstall_entry(e: &Entry, env: &Env) -> Result<Option<(String, Option<String
             Ok(write_mcp(&dest, &t.name, None)?.then(|| (format!("removed MCP server {} from {}", t.name, crate::sync::pretty(&dest.path, ctx)), Some(dest.file.clone()))))
         }
         Entry::Native(n) => {
+            validate_plugin_name(&n.name)?;
             let bin = env.profile.binaries.first().cloned().unwrap_or_default();
             let Some(exe) = ctx.which(&bin) else { return Err(err(format!("uninstalling plugin {} needs `{bin}` on PATH", n.name))) };
             let mut cmd = Command::new(exe);
@@ -3492,5 +3606,75 @@ mod tests {
         assert_eq!(stored_digest, expected);
         assert!(stored_path.join("SKILL.md").is_file());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exported_subpath_rejects_symlinks_and_escapes() {
+        let base = tmp("export-subpath");
+        let root = base.join("clone");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("skills/real")).unwrap();
+        std::fs::write(root.join("skills/real/SKILL.md"), "ok").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("skills/link")).unwrap();
+
+        assert!(check_exported_subpath(&root, Some("skills/real"), "test").is_ok());
+        assert!(check_exported_subpath(&root, Some("skills/link"), "test").unwrap_err().to_string().contains("symlink"));
+        assert!(check_exported_subpath(&root, Some("skills/link/secret.txt"), "test").unwrap_err().to_string().contains("symlink"));
+        assert!(check_exported_subpath(&root, Some("../outside"), "test").is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_preserving_symlinks_keeps_interior_links() {
+        let base = tmp("preserve-links");
+        let src = base.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("../a.txt", src.join("sub/link.txt")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", src.join("dangling")).unwrap();
+        let dst = base.join("dst");
+        copy_tree_preserving_symlinks(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "hello");
+        assert_eq!(std::fs::read_link(dst.join("sub/link.txt")).unwrap(), PathBuf::from("../a.txt"));
+        assert_eq!(std::fs::read_link(dst.join("dangling")).unwrap(), PathBuf::from("/nonexistent/target"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_json_rejects_plain_http_for_non_loopback() {
+        assert_eq!(check_http_json_url("https://registry.npmjs.org/foo").unwrap(), true);
+        assert_eq!(check_http_json_url("http://127.0.0.1:8080/foo").unwrap(), false);
+        assert_eq!(check_http_json_url("http://localhost:3000/foo").unwrap(), false);
+        assert_eq!(check_http_json_url("http://[::1]:8080/foo").unwrap(), false);
+        assert!(check_http_json_url("http://registry.npmjs.org/foo").unwrap_err().to_string().contains("plain http"));
+        assert!(check_http_json_url("ftp://example.com/foo").is_err());
+    }
+
+    #[test]
+    fn fetch_locked_fails_closed_when_path_digest_cannot_be_computed() {
+        let base = tmp("fetch-locked-fail-closed");
+        let ctx = Ctx { home: base.clone(), cwd: base.clone(), env: BTreeMap::new(), path: Vec::new() };
+        let entry = Entry::Instructions(Instructions {
+            name: "missing".into(),
+            digest: Some("sha256:0000000000000000000000000000000000000000000000000000000000000000".into()),
+            scope: "project".into(),
+            source: Some("./does-not-exist.md".into()),
+            ..Default::default()
+        });
+        let e = fetch_locked(&entry, &base, &ctx).unwrap_err().to_string();
+        assert!(e.contains("can't verify"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plugin_name_validation_rejects_unsafe_values() {
+        assert!(validate_plugin_name("acme-tools@acme-marketplace").is_ok());
+        for bad in ["", "-rf", "--help", "a/b", "a\\b", "bad\nname", "bad\x00name", "has space"] {
+            assert!(validate_plugin_name(bad).is_err(), "{bad:?}");
+        }
     }
 }

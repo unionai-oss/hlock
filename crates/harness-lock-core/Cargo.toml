@@ -44,10 +44,13 @@ regex = "1"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 # `hlock apm push` / `apm pull`: APM's registry archives are flat zips.
-zip = { version = "6", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [features]
 default = []
 # Uses https://github.com/flyteorg/flyte-sdk-rs for durable, traced trial
 # execution on a Flyte backend.
 flyte = ["dep:flyte"]
+
+[lints]
+workspace = true

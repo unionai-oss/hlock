@@ -93,11 +93,15 @@ def test_optimizers_are_resolved_apart_from_backends(tmp_path):
 
 def test_a_command_optimizer_searches_on_local_and_tune_records_both(project, monkeypatch):  # noqa: F811
     path, _ = project
+    monkeypatch.setenv("HLOCK_HOME", str(path / ".hlock-home"))
     (path / "cmd_opt.py").write_text(COMMAND)
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(Path(hlock.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
     with open(path / "harness.toml", "a") as f:
         f.write(f'\n[optimizers.cmd]\ncommand = [{json.dumps(sys.executable)}, "cmd_opt.py"]\n'
                 'options = { line = "Check your result before you finish." }\n')
+    with pytest.raises(hlock.AuditError, match="untrusted optimizer"):
+        hlock.tune(backend="local", depth="prompt", max_trials=2, optimizer="cmd")
+    assert hlock.trust_approve(manifest=str(path / "harness.toml")) >= 1
     report = json.loads(hlock.tune(backend="local", depth="prompt", max_trials=2, optimizer="cmd"))["report"]
     assert {"stage": "optimize", "ran": True, "detail": "1 edit accepted"} in report["stages"], report
     opt = tune_lock(path)["tune"]["optimizer"]

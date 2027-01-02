@@ -63,11 +63,19 @@ def test_the_base_class_describes_itself_and_run_local_runs_the_stock_handlers()
 
 
 def test_the_worker_describes_and_runs_the_backend_the_request_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("HLOCK_HOME", str(tmp_path / "hlock-home"))
     (tmp_path / "mine_backend.py").write_text(TRIALS_ONLY)
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tmp_path), os.environ.get("PYTHONPATH", "")]))
     resp = run_worker({"version": CONTRACT_VERSION, "kind": "backend.describe", "backend": "local"})
     assert resp["ok"] and resp["result"]["kinds"] == list(KINDS) and resp["result"]["model_endpoint"] is True
+    # untrusted custom backend_object is refused until approved in TrustStore
+    resp = run_worker({"version": CONTRACT_VERSION, "kind": "backend.describe", "backend": "mine",
+                       "backend_object": "mine_backend:instance"})
+    assert not resp["ok"] and "untrusted backend" in resp["error"]
+    manifest = tmp_path / "harness.toml"
+    manifest.write_text('[backends.mine]\npython = "mine_backend:instance"\n')
+    assert hlock.trust_approve(manifest=str(manifest)) == 1
     resp = run_worker({"version": CONTRACT_VERSION, "kind": "backend.describe", "backend": "mine",
                        "backend_object": "mine_backend:instance"})
     assert resp["result"] == {"name": "mine", "kinds": ["llm.run_trial"], "model_endpoint": True, "about": "trials only"}
@@ -81,6 +89,7 @@ def project(tmp_path, monkeypatch):
         if key.startswith(("HLOCK_", "HL_LLM")):
             monkeypatch.delenv(key)
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HLOCK_HOME", str(tmp_path / "hlock-home"))
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setenv("HL_PYTHON", sys.executable)
     (tmp_path / "mine_backend.py").write_text(TRIALS_ONLY)
@@ -94,6 +103,13 @@ def project(tmp_path, monkeypatch):
 
 
 def test_a_python_backend_from_the_manifest_runs_resolve_and_tune(project):
+    # untrusted project backend is refused by resolve and not executed by backend status
+    r = invoke("resolve")
+    assert r.exit_code != 0 and "untrusted backend" in r.output
+    r = invoke("backend", "status")
+    assert r.exit_code == 0 and "untrusted" in flat(r.output) and "runs llm.run_trial" not in flat(r.output)
+    assert invoke("trust", "--yes").exit_code == 0
+
     r = invoke("resolve")
     assert r.exit_code == 0, r.output
     lock = json.loads(invoke("show", "--json").output)

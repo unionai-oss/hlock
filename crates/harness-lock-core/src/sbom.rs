@@ -138,6 +138,51 @@ fn raw_items(lock: &Lockfile) -> Vec<Item> {
     for i in &lock.instructions {
         out.push(Item { id: format!("instructions:{}", i.name), ty: "file", name: i.name.clone(), version: None, purl: i.source.as_deref().and_then(|src| purl(src, None, i.dep.commit.as_deref())), digest: i.digest.clone(), license: None, source: i.source.clone(), properties: vec![("hlock:kind".into(), "instructions".into())] });
     }
+    for (kind, items) in [("subagent", &lock.subagent), ("script", &lock.script), ("middleware", &lock.middleware)] {
+        for c in items {
+            let mut props = vec![("hlock:kind".into(), kind.into())];
+            if !c.path.is_empty() {
+                props.push(("hlock:path".into(), c.path.clone()));
+            }
+            if !c.scope.is_empty() {
+                props.push(("hlock:scope".into(), c.scope.clone()));
+            }
+            if let Some(fmt) = &c.format {
+                props.push(("hlock:format".into(), fmt.clone()));
+            }
+            if let Some(sc) = &c.scan {
+                props.push(("hlock:scan".into(), sc.clone()));
+            }
+            out.push(Item {
+                id: format!("{kind}:{}", c.name),
+                ty: "file",
+                name: c.name.clone(),
+                version: None,
+                purl: c.source.as_deref().and_then(|src| purl(src, None, None)),
+                digest: c.digest.clone(),
+                license: None,
+                source: c.source.clone(),
+                properties: props,
+            });
+        }
+    }
+    for c in &lock.command {
+        let mut props = vec![("hlock:kind".into(), "command".into())];
+        if !c.path.is_empty() {
+            props.push(("hlock:path".into(), c.path.clone()));
+        }
+        out.push(Item {
+            id: format!("command:{}", c.name),
+            ty: "file",
+            name: c.name.clone(),
+            version: None,
+            purl: None,
+            digest: c.digest.clone(),
+            license: None,
+            source: None,
+            properties: props,
+        });
+    }
     for n in lock.native.iter().filter(|n| !n.kind.ends_with(".marketplace")) {
         out.push(Item { id: format!("plugin:{}", n.name), ty: "application", name: n.name.clone(), version: n.version.clone(), purl: n.source.as_deref().and_then(|s| purl(s, n.version.as_deref(), n.revision.as_deref())), digest: n.integrity.clone().filter(|i| i.starts_with("sha256:")), license: None, source: n.source.clone(), properties: vec![("hlock:kind".into(), n.kind.clone())] });
     }
@@ -323,5 +368,31 @@ mod tests {
         assert_eq!(d["relationships"].as_array().unwrap().len(), pkgs.len());
         let m = pkgs.iter().find(|p| p["name"] == "qwen3:8b").unwrap();
         assert!(m["comment"].as_str().unwrap().starts_with("machine-learning model"));
+    }
+
+    #[test]
+    fn sbom_includes_subagent_script_middleware_and_command() {
+        use crate::lockfile::FileComponent;
+        use crate::manifest::Command;
+        let dg = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut l = lock();
+        l.subagent.push(FileComponent { name: "reviewer".into(), path: ".claude/agents/reviewer.md".into(), digest: Some(dg('1')), scope: "project".into(), ..Default::default() });
+        l.script.push(FileComponent { name: "check.py".into(), path: ".agents/scripts/check.py".into(), digest: Some(dg('2')), scope: "project".into(), ..Default::default() });
+        l.middleware.push(FileComponent { name: "hooks".into(), path: ".codex/hooks.json".into(), digest: Some(dg('3')), scope: "project".into(), format: Some("codex-hooks".into()), ..Default::default() });
+        l.command.push(Command { name: "release".into(), path: "commands/release.md".into(), digest: Some(dg('4')) });
+
+        let cdx = cyclonedx(&l);
+        let comps = cdx["components"].as_array().unwrap();
+        let by = |r: &str| comps.iter().find(|c| c["bom-ref"] == r).unwrap().clone();
+        assert_eq!(by("subagent:reviewer")["hashes"][0]["content"], "1".repeat(64));
+        assert_eq!(by("script:check.py")["hashes"][0]["content"], "2".repeat(64));
+        assert_eq!(by("middleware:hooks")["hashes"][0]["content"], "3".repeat(64));
+        assert_eq!(by("command:release")["hashes"][0]["content"], "4".repeat(64));
+
+        let doc = spdx(&l);
+        let pkgs = doc["packages"].as_array().unwrap();
+        for id in ["SPDXRef-subagent-reviewer", "SPDXRef-script-check.py", "SPDXRef-middleware-hooks", "SPDXRef-command-release"] {
+            assert!(pkgs.iter().any(|p| p["SPDXID"] == id), "missing {id} in SPDX packages");
+        }
     }
 }

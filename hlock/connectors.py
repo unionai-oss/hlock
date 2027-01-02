@@ -18,6 +18,7 @@ re-linking by hand.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -101,14 +102,16 @@ def _tool_blocks(content) -> list:
 
 
 def _claude_uses(path: Path) -> list[Use]:
-    out = []
+    out, cwd = [], None
     for e in _jsonl(path):
+        if isinstance(e.get("cwd"), str) and e["cwd"]:
+            cwd = e["cwd"]
         if e.get("isSidechain") or e.get("isMeta"):
             continue
         msg = e.get("message") if isinstance(e.get("message"), dict) else {}
         for b in _tool_blocks(msg.get("content")):
             if b.get("type") == "tool_use" and isinstance(b.get("name"), str) and b["name"]:
-                out.append(Use(b["name"], str(e.get("timestamp", "")), e.get("cwd"), "claude-code"))
+                out.append(Use(b["name"], str(e.get("timestamp", "")), e.get("cwd") or cwd, "claude-code"))
     return out
 
 
@@ -128,15 +131,27 @@ def _pi_uses(path: Path) -> list[Use]:
 
 
 def _codex_uses(path: Path) -> list[Use]:
-    out = []
+    out, cwd = [], None
     for e in _jsonl(path):
         p = e.get("payload") if isinstance(e.get("payload"), dict) else {}
+        if e.get("type") == "session_meta" and isinstance(p, dict) and isinstance(p.get("cwd"), str):
+            cwd = p["cwd"]
+            continue
         if e.get("type") != "response_item" or not isinstance(p, dict):
             continue
         if p.get("type") in ("function_call", "custom_tool_call"):
-            name = p.get("name") or (p.get("arguments") or {}).get("name")
+            raw_args = p.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    parsed_args = json.loads(raw_args)
+                except ValueError:
+                    parsed_args = {}
+            else:
+                parsed_args = raw_args
+            arg_name = parsed_args.get("name") if isinstance(parsed_args, dict) else None
+            name = p.get("name") or arg_name
             if isinstance(name, str) and name:
-                out.append(Use(name, str(e.get("timestamp", "")), p.get("cwd"), "codex"))
+                out.append(Use(name, str(e.get("timestamp", "")), p.get("cwd") or cwd, "codex"))
     return out
 
 
@@ -183,13 +198,38 @@ def _session_roots(env: dict | None) -> list[Path]:
     return dirs
 
 
+def _within_project(cwd: str | None, project: Path) -> bool:
+    """Whether ``cwd`` is ``project`` or a subdirectory inside it."""
+    if not cwd:
+        return False
+    try:
+        return Path(cwd).resolve().is_relative_to(project)
+    except OSError:
+        return False
+
+
+def _transcript_cwd(path: Path) -> str | None:
+    """The session's working directory, from its transcript metadata."""
+    for e in _jsonl(path):
+        cwd = e.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+        payload = e.get("payload")
+        if isinstance(payload, dict):
+            pcwd = payload.get("cwd")
+            if isinstance(pcwd, str) and pcwd:
+                return pcwd
+    return None
+
+
 def _transcripts(roots: list[Path], project: Path | None, max_files: int) -> list[Path]:
     out = []
+    proj = project.resolve() if project is not None else None
     for root in roots:
         for p in sorted(root.rglob("*.jsonl")):
             if not p.is_file():
                 continue
-            if project is not None and project.resolve() not in p.parents:
+            if proj is not None and not _within_project(_transcript_cwd(p), proj):
                 continue
             out.append(p)
             if len(out) >= max_files:
@@ -200,9 +240,14 @@ def _transcripts(roots: list[Path], project: Path | None, max_files: int) -> lis
 def infer(env: dict | None = None, project: Path | None = None, max_files: int = 5000) -> InferResult:
     """Scan the machine's transcripts and classify their tool calls into connectors."""
     paths = _transcripts(_session_roots(env), project, max_files)
+    proj = project.resolve() if project is not None else None
     uses: list[Use] = []
     for p in paths:
-        uses.extend(uses_from(p))
+        file_uses = uses_from(p)
+        if proj is not None:
+            session_cwd = _transcript_cwd(p)
+            file_uses = [u for u in file_uses if _within_project(u.cwd or session_cwd, proj)]
+        uses.extend(file_uses)
     return infer_connectors(uses, len(paths))
 
 

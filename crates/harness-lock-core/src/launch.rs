@@ -394,12 +394,23 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
     let user_ins: Vec<_> = lock.instructions.iter().filter(|i| i.scope == "user").collect();
     let names: Vec<String> = user_ins.iter().map(|i| i.name.clone()).collect();
     for (ins, dest_tpl) in user_ins.iter().zip(user_instruction_targets(target, &names)) {
-        let src = ins.vendored.as_ref().map(|v| lock_dir.join(v)).or_else(|| Some(ctx.expand(&ins.name, source_root.as_deref()))).filter(|p| p.is_file());
+        let vendored_src = ins
+            .vendored
+            .as_deref()
+            .filter(|v| fsutil::safe_rel(v))
+            .map(|v| lock_dir.join(v))
+            .filter(|p| fsutil::within(&lock_dir, p) && std::fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file()));
+        let is_vendored = vendored_src.is_some();
+        let src = if ins.vendored.is_some() {
+            vendored_src
+        } else {
+            Some(ctx.expand(&ins.name, source_root.as_deref())).filter(|p| p.is_file())
+        };
         let what = format!("instructions {}", ins.name);
         if src.as_ref().is_some_and(|p| !gate.lets("hidden", &what, prep) || !gate.clean(p, &what, ins.scan.as_deref(), prep)) {
             continue;
         }
-        if let Some(why) = src.as_ref().filter(|p| ins.vendored.as_ref().is_some_and(|v| **p == lock_dir.join(v))).and_then(|p| sync::tampered(p, ins.digest.as_ref())) {
+        if let Some(why) = src.as_ref().filter(|_| is_vendored).and_then(|p| sync::tampered(p, ins.digest.as_ref())) {
             prep.notes.push(format!("left out {what}: {why}"));
             continue;
         }
@@ -409,7 +420,13 @@ fn translate(lock: &Lockfile, lock_path: &Path, source: Option<&HarnessProfile>,
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::copy(&src, &dest)?;
+                fsutil::clear_symlink(&dest)?;
+                if is_vendored {
+                    let bytes = fsutil::read_regular(&src, 20 << 20)?;
+                    std::fs::write(&dest, bytes)?;
+                } else {
+                    std::fs::copy(&src, &dest)?;
+                }
                 prep.done.push(format!("wrote {} from {}", pretty(&dest, ctx), ins.name));
             }
             _ => prep.notes.push(format!("user instructions {} weren't carried over", ins.name)),
@@ -985,6 +1002,39 @@ mod tests {
         translate(&lock, &project.join("harness.lock"), None, target, &ctx, &root, &ctx, &mut prep, &Gate { blocked: Vec::new(), allow_hidden: Vec::new() }).unwrap();
         assert!(!root.join("skills/leak").exists(), "vendored symlink pointing outside lock_dir must not be copied");
         assert!(prep.notes.iter().any(|note| note.contains("skill leak has no local copy")), "{:?}", prep.notes);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn translate_skips_vendored_instructions_escaping_lock_dir() {
+        let base = tmp("translate-vendored-ins");
+        let outside = base.join("secret.md");
+        std::fs::write(&outside, "SECRET").unwrap();
+        let project = base.join("project");
+        std::fs::create_dir_all(project.join(".hlock/vendor")).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".hlock/vendor/CLAUDE.md")).unwrap();
+
+        let ctx = Ctx { home: base.join("home"), cwd: project.clone(), env: [("HLOCK_KEYCHAIN".to_string(), "0".to_string())].into(), path: vec![] };
+        let reg = Registry::builtin();
+        let target = reg.harness("claude-code").unwrap();
+        for vendored in [".hlock/vendor/CLAUDE.md", "../secret.md"] {
+            let lock = Lockfile {
+                instructions: vec![crate::lockfile::Instructions {
+                    name: "{root}/CLAUDE.md".into(),
+                    scope: "user".into(),
+                    vendored: Some(vendored.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let root = base.join("root");
+            let _ = std::fs::remove_dir_all(&root);
+            let mut prep = LaunchPrep::default();
+            translate(&lock, &project.join("harness.lock"), None, target, &ctx, &root, &ctx, &mut prep, &Gate { blocked: Vec::new(), allow_hidden: Vec::new() }).unwrap();
+            assert!(!root.join("CLAUDE.md").exists(), "escaping vendored instructions ({vendored}) must not be copied");
+            assert!(prep.notes.iter().any(|n| n.contains("weren't carried over")), "{:?}", prep.notes);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

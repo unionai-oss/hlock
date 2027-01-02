@@ -608,6 +608,22 @@ def main(manifest: str | None, lock_path: str | None, trust_symlink: bool) -> No
     _set_project(manifest, lock_path)
 
 
+_META_RESTORE_ALLOWLIST = frozenset({
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "COPILOT_HOME",
+    "CURSOR_CONFIG_DIR",
+    "HERMES_HOME",
+    "IRONCLAW_REBORN_HOME",
+    "OPENCLAW_STATE_DIR",
+    "PI_CODING_AGENT_DIR",
+    "PICOCLAW_HOME",
+    "QWEN_HOME",
+    "XDG_CONFIG_HOME",
+    "ZEROCLAW_CONFIG_DIR",
+})
+
+
 def _restore_meta_env() -> None:
     """Inside a meta harness session, undo its config isolation for this process and
     everything it starts, so hlock acts on the user's real setup (see `hlock meta`)."""
@@ -618,10 +634,14 @@ def _restore_meta_env() -> None:
         changed = json.loads(marker)
     except ValueError:
         return
+    if not isinstance(changed, dict):
+        return
     for key, value in changed.items():
+        if not isinstance(key, str) or key not in _META_RESTORE_ALLOWLIST:
+            continue
         if value is None:
             os.environ.pop(key, None)
-        else:
+        elif isinstance(value, str) and "\x00" not in value:
             os.environ[key] = value
 
 
@@ -921,29 +941,30 @@ def evals_run(tasks: tuple[str, ...], pack: str | None, seeds: int, workdir: str
     root.mkdir(parents=True, exist_ok=True)
     runs, notes = [], []
     proxy = _sandbox_proxy(_l(), no_sandbox) if kind == "cli" else None
-    for tid in tasks or ids:
-        for seed in range(seeds):
-            ws = root / f"{tid}-{seed}"
-            if ws.exists():
-                _fail(f"{_show(ws)} is left from an earlier run", "remove it, or pass another [cmd]--workdir[/]")
-            with _friendly_errors():
-                task = json.loads(_prepare_eval_workspace(pack, tid, str(ws)))
-            label = f"Running {tid}" + (f" (seed {seed})" if seeds > 1 else "") + "…"
-            with _working(label) if not as_json else _friendly_errors():
-                r = _run_task(kind, task, ws, root / f"{tid}-{seed}.log", trust, notes, no_sandbox, proxy)
-                g = json.loads(_grade_eval_task(pack, tid, str(ws), manifest=manifest, lock=_l(), no_sandbox=no_sandbox,
-                                                trust=trust)) if r["started"] else None
-                for line in (g or {}).get("notes") or []:
-                    if line not in notes:
-                        notes.append(line)
-            r.update(task=tid, seed=seed, workspace=str(ws), grade=g,
-                     success=r["error"] is None and bool(g and g["success"]),
-                     score=g["score"] if g and r["error"] is None else 0.0)
-            runs.append(r)
-            if not as_json:
-                _print_run(r)
-    if proxy:
-        proxy.stop()
+    try:
+        for tid in tasks or ids:
+            for seed in range(seeds):
+                ws = root / f"{tid}-{seed}"
+                if ws.exists():
+                    _fail(f"{_show(ws)} is left from an earlier run", "remove it, or pass another [cmd]--workdir[/]")
+                with _friendly_errors():
+                    task = json.loads(_prepare_eval_workspace(pack, tid, str(ws)))
+                label = f"Running {tid}" + (f" (seed {seed})" if seeds > 1 else "") + "…"
+                with _working(label) if not as_json else _friendly_errors():
+                    r = _run_task(kind, task, ws, root / f"{tid}-{seed}.log", trust, notes, no_sandbox, proxy)
+                    g = json.loads(_grade_eval_task(pack, tid, str(ws), manifest=manifest, lock=_l(), no_sandbox=no_sandbox,
+                                                    trust=trust)) if r["started"] else None
+                    for line in (g or {}).get("notes") or []:
+                        if line not in notes:
+                            notes.append(line)
+                r.update(task=tid, seed=seed, workspace=str(ws), grade=g,
+                         success=r["error"] is None and bool(g and g["success"]),
+                         score=g["score"] if g and r["error"] is None else 0.0)
+                runs.append(r)
+                if not as_json:
+                    _print_run(r)
+    finally:
+        _stop_proxy(proxy)
     failed = sum(not r["success"] for r in runs)
     if as_json:
         console.print_json(data={"harness": lf.harness, "lock": _l(), "workdir": str(root), "notes": notes,
@@ -1166,7 +1187,8 @@ def decide_hook(use_: str, fmt: str, event: str | None, input_: str | None, verb
     """Answer one harness hook event with the lock's decider for USE (the lock is the
     global [cmd]--lock[/], which [cmd]hlock sync[/] writes into the hook). It defers,
     printing nothing, when it's unsure, slow, or can't reach the model."""
-    out = json.loads(_decide_hook(use_, fmt, input_ if input_ is not None else sys.stdin.read(), _l(), event=event))
+    payload = sys.stdin.read() if input_ is None or input_ == "-" else input_
+    out = json.loads(_decide_hook(use_, fmt, payload, _l(), event=event))
     if verbose or os.environ.get("HLOCK_DECIDE_VERBOSE"):
         print(f"hlock decide hook {use_}: {out['note']}", file=sys.stderr)
     if out["stdout"]:
@@ -1729,7 +1751,13 @@ def login(url: str | None, token: str | None, no_browser: bool) -> None:
     if token is not None:
         if token == "-":
             token = sys.stdin.readline().strip()
-        with _working(f"Checking the token with {url}…"):
+        else:
+            err_console.print(
+                "[warn]![/] passing --token on the command line exposes it in process listings and shell history; "
+                "use [cmd]--token -[/] (stdin) or [cmd]HLOCK_REGISTRY_TOKEN[/] instead",
+                soft_wrap=True,
+            )
+        with _working(f"Checking the token with {escape(url)}…"):
             r = json.loads(_registry_login_token(url, token))
     else:
         with _working(f"Contacting {url}…"):
@@ -3604,37 +3632,37 @@ def _harness_kind(name: str) -> str | None:
 def _run_cli_harness(prompt: str, as_json: bool, trust: bool = False, no_sandbox: bool = False,
                      stream: bool = False, stream_format: str = "ndjson") -> None:
     proxy = _sandbox_proxy(_l(), no_sandbox)
-    with _working("Preparing the locked environment…"):
-        prep = json.loads(launch_prepare(_l(), prompt=prompt, manifest=_m(), trust=trust, no_sandbox=no_sandbox,
-                                         proxy_env=proxy.env() if proxy else None))
-    secret_env = prep.pop("secret_env", {})  # values for the config's references; never shown
-    env = {**os.environ, **prep["env"], **secret_env}
-    sb = _sandbox_start(prep, proxy)
-    if stream:
-        _stream_run(prep, env, sb, proxy, stream_format)
-        return
-    if not as_json:
-        _print_prep(prep)
-        sys.stdout.flush()
-    start = time.monotonic()
     try:
-        if sb:
-            before = json.loads(_control_snapshot(sb["project"]))
-            with tempfile.TemporaryFile("w+") as out, _friendly_errors():
-                try:
-                    code, _ = _sbx.run(sb, stdout=out if as_json else None)
-                finally:
-                    _session_report(sb, prep["notes"] if as_json else None)
-                out.seek(0)
-                r = subprocess.CompletedProcess(sb["argv"], code if code is not None else 1, out.read() if as_json else None, "")
-            _control_report(sb["project"], before)
-        else:
-            r = subprocess.run(prep["argv"], env=env, capture_output=as_json, text=True, check=False)
-    except OSError as e:
-        _fail(f"cannot start {prep['argv'][0]}: {e}")
+        with _working("Preparing the locked environment…"):
+            prep = json.loads(launch_prepare(_l(), prompt=prompt, manifest=_m(), trust=trust, no_sandbox=no_sandbox,
+                                             proxy_env=proxy.env() if proxy else None))
+        secret_env = prep.pop("secret_env", {})  # values for the config's references; never shown
+        env = {**os.environ, **prep["env"], **secret_env}
+        sb = _sandbox_start(prep, proxy)
+        if stream:
+            _stream_run(prep, env, sb, proxy, stream_format)
+            return
+        if not as_json:
+            _print_prep(prep)
+            sys.stdout.flush()
+        start = time.monotonic()
+        try:
+            if sb:
+                before = json.loads(_control_snapshot(sb["project"]))
+                with tempfile.TemporaryFile("w+") as out, _friendly_errors():
+                    try:
+                        code, _ = _sbx.run(sb, stdout=out if as_json else None)
+                    finally:
+                        _session_report(sb, prep["notes"] if as_json else None)
+                    out.seek(0)
+                    r = subprocess.CompletedProcess(sb["argv"], code if code is not None else 1, out.read() if as_json else None, "")
+                _control_report(sb["project"], before)
+            else:
+                r = subprocess.run(prep["argv"], env=env, capture_output=as_json, text=True, check=False)
+        except OSError as e:
+            _fail(f"cannot start {escape(prep['argv'][0])}: {escape(str(e))}")
     finally:
-        if proxy:
-            proxy.stop()
+        _stop_proxy(proxy)
     latency = time.monotonic() - start
     ok = r.returncode == 0
     if as_json:
@@ -3733,10 +3761,9 @@ def _stream_run(prep: dict, env: dict, sb: dict | None, proxy, stream_format: st
                 w.close()
                 reader.join(timeout=30)
     except OSError as e:
-        _fail(f"cannot start {prep['argv'][0]}: {e}")
+        _fail(f"cannot start {escape(prep['argv'][0])}: {escape(str(e))}")
     finally:
-        if proxy:
-            proxy.stop()
+        _stop_proxy(proxy)
     for line in session:
         emit({"kind": "note", "text": line})
     latency = time.monotonic() - start
@@ -3843,47 +3870,63 @@ def launch(args: tuple[str, ...], lock: str | None, prefix: str | None, in_place
             with _friendly_errors():
                 _trust_approve(lock=lock or _l(), only=[e["digest"] for e in untrusted], manifest=_m())
     proxy = None if dry_run else _sandbox_proxy(lock or _l(), no_sandbox)
-    with _working("Preparing the locked environment…"):
-        prep = json.loads(launch_prepare(lock or _l(), harness=harness, prefix=prefix,
-                                         allow_version_mismatch=allow_version_mismatch,
-                                         in_place=in_place, args=rest, manifest=_m(), trust=trust,
-                                         allow_hidden=list(allow_hidden), no_sandbox=no_sandbox,
-                                         proxy_env=proxy.env() if proxy else None, tty=sys.stdin.isatty()))
-    secret_env = prep.pop("secret_env", {})  # values for the config's references; never shown
-    if (dry_run or as_json) and prep.get("sandbox"):
-        prep["sandbox"].pop("env", None)
-        prep["sandbox"].pop("session_env", None)
-    if as_json:
-        console.print_json(data=prep)
-        return
-    if dry_run:
+    try:
+        with _working("Preparing the locked environment…"):
+            prep = json.loads(launch_prepare(lock or _l(), harness=harness, prefix=prefix,
+                                             allow_version_mismatch=allow_version_mismatch,
+                                             in_place=in_place, args=rest, manifest=_m(), trust=trust,
+                                             allow_hidden=list(allow_hidden), no_sandbox=no_sandbox,
+                                             proxy_env=proxy.env() if proxy else None, tty=sys.stdin.isatty()))
+        secret_env = prep.pop("secret_env", {})  # values for the config's references; never shown
+        if (dry_run or as_json) and prep.get("sandbox"):
+            prep["sandbox"].pop("env", None)
+            prep["sandbox"].pop("session_env", None)
+        if as_json:
+            console.print_json(data=prep)
+            return
+        if dry_run:
+            _print_prep(prep)
+            if prep.get("sandbox"):
+                console.print(f"[muted]  runs[/] [cmd]{escape(' '.join(prep['sandbox']['argv']))}[/]", soft_wrap=True)
+            return
+        sb = _sandbox_start(prep, proxy)
         _print_prep(prep)
-        if prep.get("sandbox"):
-            console.print(f"[muted]  runs[/] [cmd]{escape(' '.join(prep['sandbox']['argv']))}[/]", soft_wrap=True)
-        return
-    sb = _sandbox_start(prep, proxy)
-    _print_prep(prep)
-    if sb:
-        # hlock stays as the parent: it stops the container and the proxy, and checks
-        # what the session changed
-        before = json.loads(_control_snapshot(sb["project"]))
-        sys.stdout.flush()
-        try:
-            with _friendly_errors():
-                code, _ = _sbx.run(sb, interactive=True)
-        finally:
-            if proxy:
-                proxy.stop()
-            _session_report(sb)
-        _control_report(sb["project"], before)
-        sys.exit(code or 0)
+        if sb:
+            # hlock stays as the parent: it stops the container and the proxy, and checks
+            # what the session changed
+            before = json.loads(_control_snapshot(sb["project"]))
+            sys.stdout.flush()
+            try:
+                with _friendly_errors():
+                    code, _ = _sbx.run(sb, interactive=True)
+            finally:
+                _session_report(sb)
+            _control_report(sb["project"], before)
+            sys.exit(code or 0)
+    finally:
+        _stop_proxy(proxy)
     env = {**os.environ, **prep["env"], **secret_env}
     sys.stdout.flush()
     sys.stderr.flush()
     try:
         os.execvpe(prep["argv"][0], prep["argv"], env)
     except OSError as e:
-        _fail(f"cannot start {prep['argv'][0]}: {e}")
+        _fail(f"cannot start {escape(prep['argv'][0])}: {escape(str(e))}")
+
+
+def _stop_proxy(proxy) -> None:
+    """Stop a sandbox key proxy and remove its temporary log directory."""
+    if proxy is None:
+        return
+    if getattr(proxy, "_hlock_stopped", False):
+        return
+    proxy._hlock_stopped = True
+    try:
+        proxy.stop()
+    finally:
+        log = getattr(proxy, "log", None)
+        if isinstance(log, Path) and log.parent.name.startswith("hlock-proxy-"):
+            shutil.rmtree(log.parent, ignore_errors=True)
 
 
 def _sandbox_proxy(lock: str, no_sandbox: bool):
@@ -3899,13 +3942,15 @@ def _sandbox_proxy(lock: str, no_sandbox: bool):
     if not keys:
         _fail("the sandbox proxies provider keys (secrets = \"proxy\"), but neither ANTHROPIC_API_KEY nor OPENAI_API_KEY is set",
               "export an API key (a subscription login can't be proxied), or set [sandbox] secrets = \"env\" and re-pin")
+    proxy_dir = Path(tempfile.mkdtemp(prefix="hlock-proxy-"))
     try:
         host = _sbx.bind_address()
         # in a directory of hlock's own, outside anything a sandbox mounts
-        log = Path(tempfile.mkdtemp(prefix="hlock-proxy-")) / "proxy.log"
+        log = proxy_dir / "proxy.log"
         return _sbx.Proxy(keys, host=host, log=log).start()
     except (OSError, RuntimeError) as e:
-        _fail(f"can't start the key proxy: {e}")
+        shutil.rmtree(proxy_dir, ignore_errors=True)
+        _fail(f"can't start the key proxy: {escape(str(e))}")
 
 
 def _sandbox_start(prep: dict, proxy) -> dict | None:
@@ -3953,11 +3998,11 @@ def _print_prep(prep: dict) -> None:
     copies = [line for line in prep["done"] if line.startswith("Copy skill")]
     for line in prep["done"]:
         if len(copies) <= 6 or not line.startswith("Copy skill"):
-            console.print(f"[ok]✓[/] {line}")
+            console.print(f"[ok]✓[/] {escape(line)}")
     if len(copies) > 6:
         console.print(f"[ok]✓[/] copied {len(copies)} skills")
     for line in prep["notes"]:
-        console.print(f"[warn]![/] {line}")
+        console.print(f"[warn]![/] {escape(line)}")
     if prep["missing_secrets"]:
         console.print(f"[warn]![/] {len(prep['missing_secrets'])} secret(s) not set; their placeholders stay: "
                       + ", ".join(prep["missing_secrets"]))
@@ -4830,30 +4875,34 @@ def backend_status(name: str | None) -> None:
         source += f"; '{info['renamed_from']}' is its old name"
 
     t = _kv_table()
-    t.add_row("backend", f"[bold]{info['name']}[/]  [muted]({source})[/]")
-    t.add_row("found", info["source"])
+    t.add_row("backend", f"[bold]{escape(info['name'])}[/]  [muted]({escape(source)})[/]")
+    t.add_row("found", escape(info["source"]))
     if info.get("options"):
-        t.add_row("options", ", ".join(f"{k}={v}" for k, v in info["options"].items()))
+        t.add_row("options", escape(", ".join(f"{k}={v}" for k, v in info["options"].items())))
     d = info.get("describe")
-    if d:
-        t.add_row("runs", ", ".join(d.get("kinds") or []) or "[warn]nothing[/]")
+    if info.get("trusted") is False:
+        t.add_row("status", "[warn]untrusted[/]  [muted](not probed; approve with `hlock trust`)[/]")
+    elif d:
+        t.add_row("runs", escape(", ".join(d.get("kinds") or [])) or "[warn]nothing[/]")
         if d.get("about"):
-            t.add_row("about", d["about"])
+            t.add_row("about", escape(d["about"]))
     elif info.get("error"):
-        t.add_row("runs", f"[err]{escape(info['error'])}[/]")
+        t.add_row("runs", f"[fail]{escape(info['error'])}[/]")
     else:
         t.add_row("runs", "trials, in process on the reference harness")
     if "Python" in info["source"] or "hlock.backends" in info["source"]:
-        t.add_row("HL_PYTHON", os.environ.get("HL_PYTHON") or "[muted]python3 (default)[/]")
+        py_env = os.environ.get("HL_PYTHON")
+        t.add_row("HL_PYTHON", escape(py_env) if py_env else "[muted]python3 (default)[/]")
     if (d or {}).get("model_endpoint"):
         llm = os.environ.get("HL_LLM_BASE_URL")
-        t.add_row("HL_LLM_BASE_URL", llm or "[muted]unset: offline reference LLM[/]")
+        t.add_row("HL_LLM_BASE_URL", escape(llm) if llm else "[muted]unset: offline reference LLM[/]")
         if llm:
-            t.add_row("HL_LLM_MODEL", os.environ.get("HL_LLM_MODEL") or "[muted]unset[/]")
+            mdl = os.environ.get("HL_LLM_MODEL")
+            t.add_row("HL_LLM_MODEL", escape(mdl) if mdl else "[muted]unset[/]")
             t.add_row("HL_LLM_API_KEY", "[ok]set[/]" if os.environ.get("HL_LLM_API_KEY") else "[muted]unset[/]")
     if info["name"] == "flyte":
         flyte_cfg = Path(os.path.expanduser((info.get("options") or {}).get("config") or "~/.flyte/config.yaml"))
-        t.add_row("flyte config", f"[path]{flyte_cfg}[/]" if flyte_cfg.exists() else "[muted]not found[/]")
+        t.add_row("flyte config", f"[path]{escape(str(flyte_cfg))}[/]" if flyte_cfg.exists() else "[muted]not found[/]")
     console.print(t)
 
 
@@ -4883,7 +4932,7 @@ def backend_list() -> None:
     t.add_column("backend")
     t.add_column("found")
     for n, src in rows.items():
-        t.add_row(f"[bold]{n}[/]", src)
+        t.add_row(f"[bold]{escape(n)}[/]", escape(src))
     console.print(t)
 
 
@@ -4902,7 +4951,7 @@ def optimizer_status(name: str | None) -> None:
     try:
         info = json.loads(optimizer_describe(_m() if has_manifest else None, optimizer=name))
     except ValueError as e:
-        _fail(str(e))
+        _fail(escape(str(e)))
     if name:
         source = "named"
     elif has_manifest:
@@ -4910,17 +4959,19 @@ def optimizer_status(name: str | None) -> None:
     else:
         source = f"no {_md()}, using the default"
     t = _kv_table()
-    t.add_row("optimizer", f"[bold]{escape(info['name'])}[/]  [muted]({source})[/]")
+    t.add_row("optimizer", f"[bold]{escape(info['name'])}[/]  [muted]({escape(source)})[/]")
     t.add_row("found", escape(info["source"]))
     if info.get("options"):
         t.add_row("options", escape(", ".join(f"{k}={v}" for k, v in info["options"].items())))
-    if not info.get("command"):
+    if info.get("trusted") is False:
+        t.add_row("status", "[warn]untrusted[/]  [muted](not loaded; approve with `hlock trust`)[/]")
+    elif not info.get("command"):
         try:
-            about = getattr(load(info["name"], info.get("object")), "about", "")
+            about = getattr(load(info["name"], info.get("object"), check_trust=True), "about", "")
             if about:
                 t.add_row("about", escape(about))
         except OptimizerError as e:
-            t.add_row("about", f"[err]{escape(str(e))}[/]")
+            t.add_row("about", f"[fail]{escape(str(e))}[/]")
     console.print(t)
 
 
@@ -4949,7 +5000,7 @@ def optimizer_list() -> None:
     t.add_column("optimizer")
     t.add_column("found")
     for n, src in rows.items():
-        t.add_row(f"[bold]{n}[/]", src)
+        t.add_row(f"[bold]{escape(n)}[/]", escape(src))
     console.print(t)
 
 
@@ -5011,11 +5062,58 @@ def _need_meta_lock() -> None:
               "set one up with [cmd]hlock meta init[/]" if not Path(_mm()).exists() else "pin it with [cmd]hlock meta pin[/]")
 
 
-def _run_shell(command: str, what: str) -> bool:
-    console.print(f"[brand]$ {command}[/]", soft_wrap=True)
-    ok = subprocess.run(command, shell=True, check=False).returncode == 0
+_SHELL_OPERATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>", "<", "<<"})
+_SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "pwsh"})
+
+
+def _is_builtin_profile(harness_id: str) -> bool:
+    try:
+        return json.loads(harness_profile(harness_id, manifest=_m()))["profile"].get("origin") == "builtin"
+    except (ValueError, OSError, KeyError):
+        return False
+
+
+def _is_builtin_runtime(runtime_id: str) -> bool:
+    if not runtime_id:
+        return False
+    try:
+        rows = json.loads(runtimes(probe=False, manifest=_m()))
+        return any(r.get("id") == runtime_id and r.get("origin") == "builtin" for r in rows)
+    except (ValueError, OSError):
+        return False
+
+
+def _run_shell(command: str | list[str], what: str, *, trusted: bool = True) -> bool:
+    if isinstance(command, str):
+        shown = command
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            err_console.print(f"[fail]✗[/] invalid command for {escape(what)} ({escape(str(exc))}); run it yourself: [cmd]{escape(shown)}[/]",
+                              soft_wrap=True)
+            return False
+    else:
+        argv = list(command)
+        shown = shlex.join(argv)
+    if not argv:
+        return False
+    if not trusted:
+        err_console.print(f"[warn]![/] refusing to run untrusted custom command for {escape(what)}; run it yourself: [cmd]{escape(shown)}[/]",
+                          soft_wrap=True)
+        return False
+    prog = Path(argv[0]).name.lower()
+    if prog in _SHELL_WRAPPERS or any(tok in _SHELL_OPERATORS or any(c in tok for c in ("\n", "\r", "\x00")) for tok in argv):
+        err_console.print(f"[warn]![/] refusing to execute shell command for {escape(what)}; run it yourself: [cmd]{escape(shown)}[/]",
+                          soft_wrap=True)
+        return False
+    console.print(f"[brand]$ {escape(shown)}[/]", soft_wrap=True)
+    try:
+        ok = subprocess.run(argv, check=False).returncode == 0
+    except OSError as exc:
+        err_console.print(f"[fail]✗[/] {escape(what)} failed ({escape(str(exc))}); run it yourself: [cmd]{escape(shown)}[/]", soft_wrap=True)
+        return False
     if not ok:
-        err_console.print(f"[fail]✗[/] {what} failed; run it yourself: [cmd]{command}[/]", soft_wrap=True)
+        err_console.print(f"[fail]✗[/] {escape(what)} failed; run it yourself: [cmd]{escape(shown)}[/]", soft_wrap=True)
     return ok
 
 
@@ -5082,14 +5180,16 @@ def meta_init_cmd(harness: str | None, provider: str | None, model: str | None, 
 
     if not c["installed"]:
         if c.get("install") and _confirm(f"Install {c['harness_name']} now?", yes):
-            c["installed"] = _run_shell(c["install"], f"installing {c['harness_name']}")
+            c["installed"] = _run_shell(c["install"], f"installing {c['harness_name']}",
+                                        trusted=_is_builtin_profile(c["harness"]))
         elif not c.get("install"):
-            console.print(f"[warn]![/] {c['harness_name']} isn't installed; see [cmd]hlock harness show {c['harness']}[/]")
+            console.print(f"[warn]![/] {escape(c['harness_name'])} isn't installed; see [cmd]hlock harness show {escape(c['harness'])}[/]")
     local_choice = c.get("local") or {}
     if local_choice and not local_choice.get("installed"):
-        console.print(f"[warn]![/] {local_choice['runtime_name']} isn't installed; install it to serve {c['model']['name']}")
+        console.print(f"[warn]![/] {escape(local_choice['runtime_name'])} isn't installed; install it to serve {escape(c['model']['name'])}")
     elif local_choice.get("pull") and _confirm(f"Download {c['model']['name']} with {local_choice['runtime_name']} now?", yes):
-        _run_shell(local_choice["pull"], f"downloading {c['model']['name']}")
+        _run_shell(local_choice["pull"], f"downloading {c['model']['name']}",
+                   trusted=_is_builtin_runtime(local_choice.get("runtime", "")))
 
     with _working("Pinning the meta harness…"):
         out = json.loads(meta_pin(out=_ml(), meta_manifest=str(mm), manifest=_m(), force=force))
@@ -5299,8 +5399,20 @@ def meta_run_cmd(job: str, instructions: tuple[str, ...], headless: bool | None,
     verified, 3 when only you can finish (for example, secrets to set), else 1.
     """
     _need_meta_lock()
+    if (
+        not job
+        or job in (".", "..")
+        or "/" in job
+        or "\\" in job
+        or ".." in job
+        or any(ord(c) < 32 or ord(c) == 127 for c in job)
+    ):
+        _fail(f"invalid job name {escape(repr(job))}: must not be empty or contain path separators, '..', or control characters")
     started = datetime.now(timezone.utc)
-    run_dir = _Project.lock.parent / ".hlock" / "meta" / "runs" / f"{job}-{started.strftime('%Y%m%dT%H%M%SZ')}"
+    runs_root = (_Project.lock.parent / ".hlock" / "meta" / "runs").resolve()
+    run_dir = (runs_root / f"{job}-{started.strftime('%Y%m%dT%H%M%SZ')}").resolve()
+    if run_dir == runs_root or not run_dir.is_relative_to(runs_root):
+        _fail(f"invalid job name {escape(repr(job))}: resolves outside meta runs directory")
     run_dir.mkdir(parents=True, exist_ok=True)
     ignore = run_dir.parent.parent / ".gitignore"
     if not ignore.exists():
@@ -5308,7 +5420,7 @@ def meta_run_cmd(job: str, instructions: tuple[str, ...], headless: bool | None,
     guide = None
     if job == "bootstrap-evals":
         guide = _scaffold_evals(Path(out) if out else _default_pack_dir(), template, count, run_dir, dry_run, as_json)
-    with _working(f"Preparing the {job} job…"):
+    with _working(f"Preparing the {escape(job)} job…"):
         prep = json.loads(meta_prepare(job, lock=_l(), meta_lock=_ml(), meta_manifest=_mm(), manifest=_m(), out=out,
                                        count=count, instructions=" ".join(instructions),
                                        guide=str(guide) if guide else None, headless=headless,
@@ -5323,15 +5435,16 @@ def meta_run_cmd(job: str, instructions: tuple[str, ...], headless: bool | None,
         console.print(f"[warn]![/] {escape(line)}")
     shown = " ".join(a if a != prep["prompt"] else f"<{_show(prompt_file)}>" for a in prep["argv"])
     env_txt = " ".join(f"{k}={_rel(v)}" for k, v in prep["env"].items() if not k.startswith(("HLOCK_", "PYTHON")))
-    console.print(f"[brand]▶[/] {prep['harness_name']} · {job} · {prep['mode']}  [muted]{env_txt}[/] [cmd]{shown}[/]",
+    console.print(f"[brand]▶[/] {escape(prep['harness_name'])} · {escape(job)} · {escape(prep['mode'])}  "
+                  f"[muted]{escape(env_txt)}[/] [cmd]{escape(shown)}[/]",
                   soft_wrap=True)
     if dry_run:
-        console.print(Panel(Text(prep["prompt"]), title=f"[brand]{_show(prompt_file)}[/]", title_align="left",
+        console.print(Panel(Text(prep["prompt"]), title=f"[brand]{escape(_show(prompt_file))}[/]", title_align="left",
                             border_style="magenta"))
         return
     if prep["paste"]:
-        console.print(f"[warn]![/] {prep['harness_name']} can't take a first message; when it starts, tell it:")
-        console.print(f"  [cmd]Read {_show(prompt_file)} and do the job it describes.[/]", soft_wrap=True)
+        console.print(f"[warn]![/] {escape(prep['harness_name'])} can't take a first message; when it starts, tell it:")
+        console.print(f"  [cmd]Read {escape(_show(prompt_file))} and do the job it describes.[/]", soft_wrap=True)
 
     env = {**os.environ, **prep["env"], **secret_env}
     # the agent runs `hlock meta verify`: make it the same hlock, however this one was installed
@@ -5342,6 +5455,7 @@ def meta_run_cmd(job: str, instructions: tuple[str, ...], headless: bool | None,
     if dirs:
         env["PATH"] = os.pathsep.join([*dict.fromkeys(dirs), env.get("PATH", "")])
     code = None
+    proc = None
     sys.stdout.flush()
     try:
         if prep["mode"] == "headless":
@@ -5353,11 +5467,22 @@ def meta_run_cmd(job: str, instructions: tuple[str, ...], headless: bool | None,
                     click.echo(line, nl=False)
                 code = proc.wait()
         else:
-            code = subprocess.run(prep["argv"], env=env, cwd=_Project.lock.parent, check=False).returncode
+            proc = subprocess.Popen(prep["argv"], env=env, cwd=_Project.lock.parent)
+            code = proc.wait()
     except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(OSError):
+                    proc.wait(timeout=5)
         console.print("[muted]interrupted; checking what got done[/]")
     except OSError as e:
-        _fail(f"cannot start {prep['argv'][0]}: {e}")
+        _fail(f"cannot start {escape(prep['argv'][0])}: {escape(str(e))}")
 
     v = _verify(job, out, count, apps)
     if v["status"] == "unverified" and code not in (None, 0):
@@ -5450,7 +5575,7 @@ def meta_agent_cmd(prompt: str, meta_lock: str | None, headless: bool) -> None:
 def _default_pack_dir() -> Path:
     """The manifest's first eval pack, else ./evals next to the project's lock."""
     try:
-        packs = Manifest.load(_m()).eval_packs if Path(_m()).exists() else []
+        packs = Manifest.load(_m()).eval_packs() if Path(_m()).exists() else []
     except ValueError:
         packs = []
     if packs:
@@ -5507,8 +5632,9 @@ def _locked_models(harness_id: str) -> list[str]:
 
 
 def _default_manifest(name: str, pack: str, target: str | None = None, models: list[str] | None = None) -> str:
+    safe_target_comment = target.replace("\n", " ").replace("\r", " ") if target else ""
     target_block = (
-        f'[target]\nharness = "{target}"            # the harness this lock is for\n'
+        f"[target]\nharness = {json.dumps(target)}            # the harness this lock is for\n"
         if target
         else '# [target]\n# harness = "claude-code"      # the harness this lock is for (see: hlock harness list)\n'
     )
@@ -5516,18 +5642,18 @@ def _default_manifest(name: str, pack: str, target: str | None = None, models: l
         planner = 'any_of = ["reference:qwen-7b", "reference:qwen-32b"]'
         harness_line = 'harness = ["reference"]'
     elif models:
-        planner = "any_of = [" + ", ".join(f'"{m}"' for m in models) + "]"
-        harness_line = f'harness = ["{target}"]'
+        planner = "any_of = [" + ", ".join(json.dumps(m) for m in models) + "]"
+        harness_line = f"harness = [{json.dumps(target)}]"
     else:
-        planner = f'any_of = []                  # the models {target} runs, e.g. "anthropic:claude-sonnet-5-5"'
-        harness_line = f'harness = ["{target}"]'
+        planner = f'any_of = []                  # the models {safe_target_comment} runs, e.g. "anthropic:claude-sonnet-5-5"'
+        harness_line = f"harness = [{json.dumps(target)}]"
     return f"""# hlock manifest — declare what the resolver may try and what 'best' means.
 [project]
-name = "{name}"
+name = {json.dumps(name)}
 
 {target_block}
 [evals]
-packs = ["{pack}"]
+packs = [{json.dumps(pack)}]
 seeds = 2
 
 [candidates.llm.planner]

@@ -283,16 +283,36 @@ pub fn profile_digest(root: &Path, rel: &str) -> Result<String> {
 }
 
 fn profile_path(root: &Path, rel: &str) -> Result<PathBuf> {
-    let p = Path::new(rel);
-    if p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if !crate::fsutil::safe_rel(rel) {
         return Err(err(format!("[sandbox] profile {rel:?} must be a path inside the project")));
     }
-    let full = root.join(p);
-    let meta = std::fs::symlink_metadata(&full).map_err(|e| err(format!("[sandbox] profile {rel}: {e}")))?;
+    let mut cur = root.to_path_buf();
+    let mut saw_normal = false;
+    for c in Path::new(rel).components() {
+        match c {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(part) => {
+                saw_normal = true;
+                cur.push(part);
+                let meta = std::fs::symlink_metadata(&cur).map_err(|e| err(format!("[sandbox] profile {rel}: {e}")))?;
+                if meta.file_type().is_symlink() {
+                    return Err(err(format!("[sandbox] profile {rel:?} must not traverse a symlink")));
+                }
+            }
+            _ => return Err(err(format!("[sandbox] profile {rel:?} must be a path inside the project"))),
+        }
+    }
+    if !saw_normal {
+        return Err(err(format!("[sandbox] profile {rel:?} must be a path inside the project")));
+    }
+    let meta = std::fs::symlink_metadata(&cur).map_err(|e| err(format!("[sandbox] profile {rel}: {e}")))?;
     if !meta.is_file() {
         return Err(err(format!("[sandbox] profile {rel} isn't a regular file")));
     }
-    Ok(full)
+    if !crate::fsutil::within(root, &cur) {
+        return Err(err(format!("[sandbox] profile {rel:?} must be a path inside the project")));
+    }
+    Ok(cur)
 }
 
 // --------------------------------------------------------------------------- //
@@ -525,7 +545,53 @@ pub fn runner_keeps(k: &str) -> bool {
 
 /// Variables that change how the runner process itself behaves: never set from the lock.
 fn steers_runner(k: &str) -> bool {
-    runner_keeps(k) || k.starts_with("LD_") || k.starts_with("DYLD_") || k.starts_with("DOCKER_") || matches!(k, "PATH" | "BASH_ENV" | "ENV")
+    runner_keeps(k)
+        || k.starts_with("LD_")
+        || k.starts_with("DYLD_")
+        || k.starts_with("DOCKER_")
+        || matches!(
+            k,
+            "PATH"
+                | "BASH_ENV"
+                | "ENV"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "NODE_OPTIONS"
+                | "SHELLOPTS"
+                | "PS4"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "CURL_CA_BUNDLE"
+                | "REQUESTS_CA_BUNDLE"
+        )
+        || matches!(
+            k.to_ascii_uppercase().as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY"
+        )
+}
+
+/// Whether `url` is an `https://` URL targeting `expected_host` (default port 443 only),
+/// rejecting lookalike subdomains (`api.openai.com.attacker.com`), userinfo (`@`), or other ports.
+fn url_matches_https_host(url: &str, expected_host: &str) -> bool {
+    let Some(scheme) = url.get(..8) else { return false };
+    if !scheme.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let rest = &url[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port != "443" {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    host.eq_ignore_ascii_case(expected_host)
 }
 
 /// The host variables that pass into every sandbox when set.
@@ -612,7 +678,7 @@ impl Sandbox {
                 // another endpoint would go to the wrong place
                 for (_, key, host, _) in crate::openshell::KEY_ROUTES {
                     let base = key.replace("_API_KEY", "_BASE_URL");
-                    if let Some(url) = ctx.var(&base).filter(|u| !u.trim_end_matches('/').starts_with(&format!("https://{host}"))) {
+                    if let Some(url) = ctx.var(&base).filter(|u| !url_matches_https_host(u, host)) {
                         return Err(err(format!("{base} is {url}, but an OpenShell provider sends {key} to {host} only; unset {base}, or use secrets = \"env\" with an OpenShell policy in profile that allows its host")));
                     }
                 }
@@ -733,8 +799,12 @@ impl Sandbox {
     pub fn kill(&self, w: &Wrapped) {
         if let Some((prog, args)) = w.kill.split_first() {
             let mut c = std::process::Command::new(prog);
-            c.args(args).env_clear().envs(&w.env);
-            let _ = crate::process::run(c, &crate::process::Limits::timeout(std::time::Duration::from_secs(30)));
+            c.args(args).env_clear().envs(&w.env).stdin(std::process::Stdio::null());
+            let limits = crate::process::Limits {
+                untracked: true,
+                ..crate::process::Limits::timeout(std::time::Duration::from_secs(30))
+            };
+            let _ = crate::process::run(c, &limits);
         }
     }
 
@@ -845,8 +915,10 @@ pub fn docker_program(argv0: &str, mounts: &[Mount]) -> String {
 
 /// This process's user and group: what the agent runs as inside, so its files are yours.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 fn owner() -> Option<(u32, u32)> {
-    // SAFETY: getuid and getgid can't fail and touch no memory
+    // SAFETY: POSIX `getuid(2)` and `getgid(2)` take no pointers, cannot fail, and have
+    // no safety preconditions or memory-safety effects.
     Some(unsafe { (libc::getuid(), libc::getgid()) })
 }
 
@@ -879,10 +951,16 @@ fn normalize(mounts: Vec<Mount>) -> Result<Vec<Mount>> {
                 return Err(err(format!("can't mount {s} into the sandbox: its path has a character the runner would misread")));
             }
         }
-        // the same place twice (a workspace that's the project): writable wins, since a
-        // command's own working directory is listed first and is meant to be written
+        // Merging duplicate destinations: read-only always wins (never downgrade a read-only
+        // mount or overlay to read-write), and an overlay `src != dst` is preserved rather
+        // than silently dropped (a stricter or later overlay wins).
         if let Some(prev) = out.iter_mut().find(|x| x.dst == dst) {
-            prev.readonly &= m.readonly;
+            let prev_overlay = prev.src != prev.dst;
+            let new_overlay = src != dst;
+            if new_overlay && (m.readonly || !prev.readonly || !prev_overlay) {
+                prev.src = src;
+            }
+            prev.readonly |= m.readonly;
             continue;
         }
         out.push(Mount { src, dst, readonly: m.readonly });
@@ -930,10 +1008,13 @@ pub fn control_paths(project: &Path) -> Vec<PathBuf> {
 }
 
 /// What a sandboxed run sees of the project: the project read-write, control paths
-/// read-only, `.hlock/sandbox-env` read-write again, `.env` files covered by an empty file.
+/// read-only (including read-only empty overlays for absent control files and missing
+/// `.git/hooks` / `.git/config` when `.git` exists), `.hlock/sandbox-env` read-write again,
+/// `.env` files covered by an empty file.
 pub fn project_mounts(project: &Path) -> Result<Vec<Mount>> {
     let mut m = vec![Mount::rw(project)];
     m.extend(control_paths(project).iter().map(|p| Mount::ro(p)));
+    m.extend(absent_control_mounts(project)?);
     m.extend(covered(project)?);
     Ok(m)
 }
@@ -949,9 +1030,7 @@ pub fn project_ro_mounts(project: &Path) -> Result<Vec<Mount>> {
 /// filled-in secrets and logins) and Docker build contexts.
 const COVERED_DIRS: &[&str] = &[".hlock/env", ".hlock/docker"];
 
-/// hlock's empty file and directory, mounted read-only over what a sandbox doesn't see:
-/// `.env` files and [`COVERED_DIRS`].
-fn covered(project: &Path) -> Result<Vec<Mount>> {
+fn empty_stubs(project: &Path) -> Result<(PathBuf, PathBuf)> {
     let env_dir = project.join(SANDBOX_ENV_DIR);
     crate::sync::ignore_env(&env_dir)?;
     let (empty, empty_dir) = (env_dir.join(".empty"), env_dir.join(".empty-dir"));
@@ -959,6 +1038,38 @@ fn covered(project: &Path) -> Result<Vec<Mount>> {
         std::fs::write(&empty, b"")?;
     }
     std::fs::create_dir_all(&empty_dir)?;
+    Ok((empty, empty_dir))
+}
+
+/// Read-only empty overlays for control files that don't exist yet (`.envrc`,
+/// `hlock-policy.toml`, `harness.toml`), and for missing `.git/hooks` / `.git/config` when
+/// `.git` exists, so a sandboxed process can't plant them over the read-write project.
+fn absent_control_mounts(project: &Path) -> Result<Vec<Mount>> {
+    let (empty, empty_dir) = empty_stubs(project)?;
+    let mut m = Vec::new();
+    for f in CONTROL_FILES {
+        let dst = project.join(f);
+        if !dst.exists() {
+            m.push(Mount { src: empty.clone(), dst, readonly: true });
+        }
+    }
+    if project.join(".git").is_dir() {
+        let hooks = project.join(".git/hooks");
+        if !hooks.exists() {
+            m.push(Mount { src: empty_dir, dst: hooks, readonly: true });
+        }
+        let cfg = project.join(".git/config");
+        if !cfg.exists() {
+            m.push(Mount { src: empty, dst: cfg, readonly: true });
+        }
+    }
+    Ok(m)
+}
+
+/// hlock's empty file and directory, mounted read-only over what a sandbox doesn't see:
+/// `.env` files and [`COVERED_DIRS`].
+fn covered(project: &Path) -> Result<Vec<Mount>> {
+    let (empty, empty_dir) = empty_stubs(project)?;
     let mut m: Vec<Mount> = hidden_files(project)?.into_iter().map(|f| Mount { src: empty.clone(), dst: f, readonly: true }).collect();
     for d in COVERED_DIRS.iter().map(|d| project.join(d)).filter(|d| d.is_dir()) {
         m.push(Mount { src: empty_dir.clone(), dst: d, readonly: true });
@@ -998,8 +1109,11 @@ pub fn hidden_files(project: &Path) -> Result<Vec<PathBuf>> {
                 if !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push(e.path());
                 }
-            } else if (ft.is_file() || ft.is_symlink()) && (name == ".env" || name.starts_with(".env.")) {
-                out.push(e.path());
+            } else if ft.is_file() || ft.is_symlink() {
+                let lower = name.to_ascii_lowercase();
+                if lower == ".env" || lower.starts_with(".env.") {
+                    out.push(e.path());
+                }
             }
         }
     }
@@ -1048,7 +1162,9 @@ pub fn disabled(flag: bool, ctx: &Ctx) -> (bool, Option<String>) {
     if flag {
         return (true, None);
     }
-    let var = ctx.var(NO_SANDBOX).is_some_and(|v| !matches!(v, "0" | "false"));
+    let var = ctx
+        .var(NO_SANDBOX)
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"));
     match (var, ctx.var(IN_SANDBOX).is_some()) {
         (true, true) => (false, Some(format!("ignoring {NO_SANDBOX}: {IN_SANDBOX} is set"))),
         (v, _) => (v, None),
@@ -1427,5 +1543,137 @@ mod tests {
         let (off, note) = disabled(false, &c);
         assert!(!off && note.is_some());
         assert!(disabled(true, &c).0);
+    }
+
+    #[test]
+    fn no_sandbox_falsy_values_do_not_disable() {
+        let d = tmp("falsy");
+        let mut c = ctx(&d);
+        for val in ["", "  ", "0", " 0 ", "false", "FALSE", "False", "no", "NO", "off", "OFF", " off "] {
+            c.env.insert(NO_SANDBOX.into(), val.into());
+            assert_eq!(disabled(false, &c), (false, None), "value {val:?} should not disable sandbox");
+        }
+        for val in ["1", "true", "yes", "on"] {
+            c.env.insert(NO_SANDBOX.into(), val.into());
+            assert_eq!(disabled(false, &c), (true, None), "value {val:?} should disable sandbox");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_path_rejects_intermediate_and_leaf_symlinks() {
+        let d = tmp("prof-sym");
+        let proj = d.join("proj");
+        let outside = d.join("outside");
+        std::fs::create_dir_all(proj.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.sb"), "(version 1)").unwrap();
+        std::fs::write(proj.join("sub/ok.sb"), "(version 1)").unwrap();
+        // Intermediate directory symlink escaping the project
+        std::os::unix::fs::symlink(&outside, proj.join("linkdir")).unwrap();
+        // Leaf symlink
+        std::os::unix::fs::symlink(outside.join("secret.sb"), proj.join("leaf.sb")).unwrap();
+
+        assert!(profile_path(&proj, "sub/ok.sb").is_ok());
+        assert!(profile_path(&proj, "linkdir/secret.sb").unwrap_err().to_string().contains("symlink"));
+        assert!(profile_path(&proj, "leaf.sb").unwrap_err().to_string().contains("symlink"));
+        assert!(profile_path(&proj, "").is_err());
+        assert!(profile_path(&proj, ".").is_err());
+    }
+
+    #[test]
+    fn steers_runner_blocks_interpreter_tls_and_proxy_vars() {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "SHELLOPTS",
+            "PS4",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+            "all_proxy",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+        ] {
+            assert!(steers_runner(var), "{var} must be blocked by steers_runner");
+        }
+        assert!(!steers_runner("ANTHROPIC_API_KEY"));
+        assert!(!steers_runner("CLAUDE_CONFIG_DIR"));
+    }
+
+    #[test]
+    fn openshell_base_url_host_matching_is_exact() {
+        assert!(url_matches_https_host("https://api.openai.com", "api.openai.com"));
+        assert!(url_matches_https_host("https://api.openai.com/", "api.openai.com"));
+        assert!(url_matches_https_host("https://api.openai.com/v1", "api.openai.com"));
+        assert!(url_matches_https_host("https://api.openai.com:443/v1", "api.openai.com"));
+        assert!(url_matches_https_host("HTTPS://API.OPENAI.COM/v1", "api.openai.com"));
+        for bad in [
+            "https://api.openai.com.attacker.com",
+            "https://api.openai.com.attacker.com/v1",
+            "https://api.openai.com@attacker.com/v1",
+            "https://api.openai.com:8443/v1",
+            "http://api.openai.com/v1",
+            "https://api.openai.com\\@attacker.com/v1",
+            "",
+        ] {
+            assert!(!url_matches_https_host(bad, "api.openai.com"), "{bad:?} must not match api.openai.com");
+        }
+    }
+
+    #[test]
+    fn hidden_files_matches_case_insensitively() {
+        let d = tmp("hidden-case");
+        std::fs::write(d.join(".ENV"), "A=1").unwrap();
+        std::fs::write(d.join(".Env.local"), "B=2").unwrap();
+        std::fs::write(d.join("notenv"), "C=3").unwrap();
+        let found = hidden_files(&d).unwrap();
+        let names: Vec<String> = found.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case(".env")), "{names:?}");
+        assert!(names.iter().any(|n| n.eq_ignore_ascii_case(".env.local")), "{names:?}");
+        assert!(!names.contains(&"notenv".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn project_mounts_cover_absent_control_files_and_missing_git_hooks() {
+        let d = tmp("absent-ctrl");
+        let proj = d.join("proj");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(proj.join("harness.toml"), "").unwrap();
+        let mounts = normalize(project_mounts(&proj).unwrap()).unwrap();
+        let empty = std::fs::canonicalize(proj.join(SANDBOX_ENV_DIR).join(".empty")).unwrap();
+        let empty_dir = std::fs::canonicalize(proj.join(SANDBOX_ENV_DIR).join(".empty-dir")).unwrap();
+        assert!(mounts.iter().any(|m| m.dst == proj.join(".envrc") && m.src == empty && m.readonly), "{mounts:?}");
+        assert!(mounts.iter().any(|m| m.dst == proj.join("hlock-policy.toml") && m.src == empty && m.readonly), "{mounts:?}");
+        assert!(mounts.iter().any(|m| m.dst == proj.join(".git/hooks") && m.src == empty_dir && m.readonly), "{mounts:?}");
+        assert!(mounts.iter().any(|m| m.dst == proj.join(".git/config") && m.src == empty && m.readonly), "{mounts:?}");
+    }
+
+    #[test]
+    fn normalize_preserves_readonly_and_overlays() {
+        let d = tmp("norm-merge");
+        let target = d.join("secret");
+        let empty = d.join("empty");
+        std::fs::write(&target, "real").unwrap();
+        std::fs::write(&empty, "").unwrap();
+        // RW followed by RO overlay: RO and overlay src must win
+        let m1 = normalize(vec![Mount::rw(&target), Mount { src: empty.clone(), dst: target.clone(), readonly: true }]).unwrap();
+        assert_eq!(m1.len(), 1);
+        assert!(m1[0].readonly && m1[0].src == empty, "{m1:?}");
+        // RO overlay followed by RW mount at same dst: RO and overlay src must NOT be downgraded
+        let m2 = normalize(vec![Mount { src: empty.clone(), dst: target.clone(), readonly: true }, Mount::rw(&target)]).unwrap();
+        assert_eq!(m2.len(), 1);
+        assert!(m2[0].readonly && m2[0].src == empty, "{m2:?}");
+        // RO followed by RW (same src): RO must NOT be downgraded
+        let m3 = normalize(vec![Mount::ro(&target), Mount::rw(&target)]).unwrap();
+        assert_eq!(m3.len(), 1);
+        assert!(m3[0].readonly, "{m3:?}");
     }
 }

@@ -322,6 +322,10 @@ def test_custom_job_and_jobs_list(project, monkeypatch):
     r = invoke("meta", "jobs", "--json")
     assert [j["name"] for j in json.loads(r.output)] == ["install", "bootstrap-evals", "update", "environment", "notes"]
     monkeypatch.setenv("FAKE_AGENT", "echo hi > NOTES.md")
+    # custom verify command is refused until approved with `hlock trust`
+    r = invoke("meta", "run", "notes", "--headless", "be", "brief")
+    assert r.exit_code != 0 and "untrusted meta-verify" in r.output, r.output
+    assert invoke("trust", "--yes").exit_code == 0
     r = invoke("meta", "run", "notes", "--headless", "be", "brief")
     assert r.exit_code == 0, r.output
     prompt = (project["project"] / ".agent-prompt").read_text()

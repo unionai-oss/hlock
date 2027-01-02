@@ -71,15 +71,44 @@ def _pack(root: Path, skip: dict | None = None) -> dict:
     return files
 
 
+#: Maximum total decompressed bytes accepted when unpacking a Flyte task workspace.
+MAX_UNPACK_BYTES = 256 * 1024 * 1024
+#: Maximum number of files accepted when unpacking a Flyte task workspace.
+MAX_UNPACK_FILES = 10_000
+
+
 def _unpack(files: dict, root: Path) -> None:
+    if not isinstance(files, dict):
+        raise BackendError("a Flyte task returned invalid workspace files")
+    if len(files) > MAX_UNPACK_FILES:
+        raise BackendError(f"a Flyte task returned too many files ({len(files)} > {MAX_UNPACK_FILES})")
+    root_resolved = root.resolve()
+    total_bytes = 0
     for rel, data in files.items():
-        out = (root / rel).resolve()
-        if root.resolve() not in out.parents:
+        if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+            raise BackendError(f"a Flyte task returned a file outside its workspace: {rel!r}")
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
             raise BackendError(f"a Flyte task returned a file outside its workspace: {rel}")
+        cur = root
+        for part in rel_path.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise BackendError(f"a Flyte task returned a symlinked path outside its workspace: {rel}")
+        out = (root / rel_path).resolve()
+        if out == root_resolved or not out.is_relative_to(root_resolved):
+            raise BackendError(f"a Flyte task returned a file outside its workspace: {rel}")
+        if not isinstance(data, str):
+            raise BackendError(f"a Flyte task returned invalid file data for {rel}")
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except ValueError as exc:
+            raise BackendError(f"a Flyte task returned invalid base64 for {rel}: {exc}") from exc
+        total_bytes += len(raw)
+        if total_bytes > MAX_UNPACK_BYTES:
+            raise BackendError(f"a Flyte task returned over {MAX_UNPACK_BYTES} bytes of decompressed files")
         out.parent.mkdir(parents=True, exist_ok=True)
-        if out.is_symlink():
-            out.unlink()
-        out.write_bytes(base64.b64decode(data))
+        out.write_bytes(raw)
 
 
 #: What the tasks get from this machine's environment (the key goes as a Flyte secret).

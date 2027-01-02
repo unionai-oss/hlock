@@ -836,6 +836,30 @@ impl Lockfile {
             }
             dep(&format!("[[instructions]] {}", i.name), &i.dep)?;
         }
+        for (kind, items) in [("subagent", &self.subagent), ("script", &self.script), ("middleware", &self.middleware)] {
+            for c in items {
+                name(&format!("[[{kind}]] name"), &c.name)?;
+                if let Some(v) = &c.vendored {
+                    rel(&format!("[[{kind}]] {} vendored", c.name), v)?;
+                }
+                if !c.path.is_empty() {
+                    let check = if c.scope == "user" || c.scope.is_empty() {
+                        c.path.strip_prefix("{root}/").or_else(|| c.path.strip_prefix("~/"))
+                    } else {
+                        None
+                    };
+                    match check {
+                        Some(rest) => rel(&format!("[[{kind}]] {} path", c.name), rest)?,
+                        None => {
+                            if c.path == "{root}" || c.path.starts_with("{root}/") {
+                                return Err(Error::Lockfile(format!("[[{kind}]] {} path {:?} uses {{root}} outside user scope", c.name, c.path)));
+                            }
+                            rel(&format!("[[{kind}]] {} path", c.name), &c.path)?;
+                        }
+                    }
+                }
+            }
+        }
         for p in &self.package {
             name("[[package]] name", &p.name)?;
             dep(&format!("[[package]] {}", p.name), &p.dep)?;
@@ -1314,6 +1338,14 @@ mod tests {
             ("[[command]]\nname = \"x\"\npath = \"a.md\"\n[[command]]\nname = \"x\"\npath = \"b.md\"\n", "recorded twice"),
             ("[context]\nprofile = \"everything\"\n", "[context] profile"),
             ("[project]\navatar = \"../me.png\"\n", "[project] avatar"),
+            ("[[subagent]]\nname = \"../evil\"\npath = \".claude/agents/a.md\"\nscope = \"project\"\n", "[[subagent]] name"),
+            ("[[subagent]]\nname = \"a\"\npath = \"../../etc/passwd\"\nscope = \"project\"\n", "[[subagent]] a path"),
+            ("[[subagent]]\nname = \"a\"\npath = \".claude/agents/a.md\"\nscope = \"project\"\nvendored = \"/etc/passwd\"\n", "[[subagent]] a vendored"),
+            ("[[subagent]]\nname = \"a\"\npath = \"{root}/../etc/passwd\"\nscope = \"user\"\n", "[[subagent]] a path"),
+            ("[[script]]\nname = \"a/b.sh\"\npath = \".agents/scripts/a.sh\"\nscope = \"project\"\n", "[[script]] name"),
+            ("[[script]]\nname = \"a.sh\"\npath = \"~/evil.sh\"\nscope = \"project\"\n", "[[script]] a.sh path"),
+            ("[[middleware]]\nname = \"mw\"\npath = \".codex/hooks.json\"\nscope = \"project\"\nvendored = \"../leak\"\n", "[[middleware]] mw vendored"),
+            ("[[middleware]]\nname = \"mw\"\npath = \"/abs/hooks.json\"\nscope = \"user\"\n", "[[middleware]] mw path"),
         ] {
             let e = Lockfile::from_str(&format!("{HEAD}{body}")).unwrap_err().to_string();
             assert!(e.contains(field), "{body}: {e}");
@@ -1321,6 +1353,10 @@ mod tests {
         // what real locks hold still loads: instruction names are paths, checked where used
         let ok = format!(
             "{HEAD}[harness]\nname = \"claude-code\"\nversion = \"2.1.0\"\n[[instructions]]\nname = \"~/.claude/CLAUDE.md\"\nscope = \"user\"\n\
+             [[subagent]]\nname = \"reviewer\"\npath = \".claude/agents/reviewer.md\"\nscope = \"project\"\n\
+             [[subagent]]\nname = \"u\"\npath = \"{{root}}/agents/u.md\"\nscope = \"user\"\nvendored = \".hlock/vendor/claude-code/subagent/u.md\"\n\
+             [[script]]\nname = \"check.py\"\npath = \".agents/scripts/check.py\"\nscope = \"project\"\n\
+             [[middleware]]\nname = \"hooks\"\npath = \".codex/hooks.json\"\nscope = \"project\"\n\
              [[runtime]]\nname = \"ollama\"\nlocation = \"local\"\n[[runtime.model]]\nid = \"qwen3:8b\"\nsource = \"ollama:qwen3:8b\"\n\
              [[decider]]\nuse = \"approve\"\nmodel = \"kev:4b\"\nruntime = \"ollama\"\n"
         );

@@ -23,6 +23,8 @@ pub const MAX_ARCHIVE: usize = 50 << 20;
 const MAX_ENTRIES: usize = 5000;
 /// The most a package may unpack to.
 const MAX_UNPACKED: u64 = 256 << 20;
+/// The most decompressed bytes a tar.gz package stream may yield (file data + tar headers).
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_UNPACKED + (MAX_ENTRIES as u64) * 4096;
 /// Files at the package root that go along with `apm.yml` and `.apm/` (case-insensitive).
 const DOCS: &[&str] = &["readme.md", "changelog.md", "license", "licence", "license.md", "licence.md", "license.txt", "licence.txt"];
 
@@ -267,6 +269,19 @@ fn newest(versions: &[Value]) -> Option<&Value> {
     semver.map(|(_, v)| v).or_else(|| versions.iter().max_by_key(|v| v["published_at"].as_str().unwrap_or("")))
 }
 
+/// Dangerous control paths that must never be unpacked from an APM package.
+fn dangerous_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let comps: Vec<&str> = lower.split('/').collect();
+    if comps.iter().any(|c| *c == ".git") {
+        return true;
+    }
+    if lower == ".vscode/tasks.json" || lower.ends_with("/.vscode/tasks.json") {
+        return true;
+    }
+    matches!(comps.last().copied(), Some(".envrc" | "hlock-policy.toml"))
+}
+
 /// Unpack a package archive (a zip, or a gzip'd tar) into `dest`, refusing anything but
 /// plain files at relative paths. Returns the paths.
 pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
@@ -281,17 +296,31 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
         if path.starts_with('/') || path.contains('\\') || !safe_rel(&path) {
             return Err(bad(format!("{path:?} is outside the archive")));
         }
-        total += size;
-        if total > MAX_UNPACKED {
+        if dangerous_path(&path) {
+            return Err(bad(format!("{path:?} is a dangerous path not allowed in a package")));
+        }
+        let remaining = MAX_UNPACKED.saturating_sub(total);
+        if size > remaining {
             return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
         }
         let to = dest.join(&path);
         crate::fsutil::check_within(&path, dest, &to)?;
+        let mut buf = Vec::new();
+        reader.take(remaining.saturating_add(1)).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
+        let actual = buf.len() as u64;
+        if actual > remaining {
+            return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+        }
+        if actual != size {
+            return Err(bad(format!("{path:?} isn't the size its header says")));
+        }
+        total = total.checked_add(actual).ok_or_else(|| bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)))?;
+        if total > MAX_UNPACKED {
+            return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+        }
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
         }
-        let mut buf = Vec::new();
-        reader.take(MAX_UNPACKED + 1).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| bad(format!("{path}: {e}")))?;
         f.write_all(&buf).map_err(|e| crate::error::io_at(&to, e))?;
         out.push(path);
@@ -299,12 +328,19 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
     };
     if bytes.starts_with(b"PK") {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
+        if archive.len() > MAX_ENTRIES {
+            return Err(bad(format!("more than {MAX_ENTRIES} entries")));
+        }
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
-            let name = f.name().to_string();
+            let name = f.name().map_err(|e| bad(e.to_string()))?.into_owned();
             if f.is_dir() {
-                if !safe_rel(name.trim_end_matches('/')) {
+                let dir = name.trim_start_matches("./").trim_end_matches('/');
+                if !safe_rel(dir) {
                     return Err(bad(format!("{name:?} is outside the archive")));
+                }
+                if dangerous_path(dir) {
+                    return Err(bad(format!("{name:?} is a dangerous path not allowed in a package")));
                 }
                 continue;
             }
@@ -315,22 +351,34 @@ pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
             write(name, size, &mut f, &mut out)?;
         }
     } else if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-        for entry in archive.entries().map_err(|e| bad(e.to_string()))? {
-            let mut entry = entry.map_err(|e| bad(e.to_string()))?;
-            let name = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| bad("a path that isn't UTF-8".into()))?;
-            match entry.header().entry_type() {
-                tar::EntryType::Directory => {
-                    if !safe_rel(name.trim_start_matches("./").trim_end_matches('/')) && name.trim_matches(['.', '/']) != "" {
-                        return Err(bad(format!("{name:?} is outside the archive")));
-                    }
-                    continue;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes).take(MAX_DECOMPRESSED_BYTES + 1));
+        {
+            for (i, entry) in archive.entries().map_err(|e| bad(e.to_string()))?.enumerate() {
+                if i >= MAX_ENTRIES {
+                    return Err(bad(format!("more than {MAX_ENTRIES} entries")));
                 }
-                tar::EntryType::Regular | tar::EntryType::Continuous => {}
-                t => return Err(bad(format!("{name:?} is a {t:?}, not a regular file"))),
+                let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+                let name = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| bad("a path that isn't UTF-8".into()))?;
+                match entry.header().entry_type() {
+                    tar::EntryType::Directory => {
+                        let dir = name.trim_start_matches("./").trim_end_matches('/');
+                        if !safe_rel(dir) && name.trim_matches(['.', '/']) != "" {
+                            return Err(bad(format!("{name:?} is outside the archive")));
+                        }
+                        if !dir.is_empty() && dangerous_path(dir) {
+                            return Err(bad(format!("{name:?} is a dangerous path not allowed in a package")));
+                        }
+                        continue;
+                    }
+                    tar::EntryType::Regular | tar::EntryType::Continuous => {}
+                    t => return Err(bad(format!("{name:?} is a {t:?}, not a regular file"))),
+                }
+                let size = entry.size();
+                write(name, size, &mut entry, &mut out)?;
             }
-            let size = entry.header().size().unwrap_or(0);
-            write(name, size, &mut entry, &mut out)?;
+        }
+        if archive.into_inner().limit() == 0 {
+            return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
         }
     } else {
         return Err(bad("it's neither a zip nor a tar.gz".into()));
@@ -394,6 +442,7 @@ pub fn pull(url: &str, spec: &str, into: Option<&Path>, force: bool, allow_hidde
     }
     for p in &paths {
         let to = dest.join(p);
+        crate::fsutil::check_within(p, &dest, &to)?;
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
             crate::fsutil::check_within(p, &dest, &to)?;
@@ -494,6 +543,33 @@ mod tests {
             assert!(e.contains(why), "{why}: {e}");
         }
         assert!(unpack(b"not an archive", &d).unwrap_err().to_string().contains("neither"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dangerous_paths_and_pax_sizes_are_handled_safely() {
+        let d = tmp("dangerous");
+        let zipped = |name: &str| {
+            let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file(name, o).unwrap();
+            z.write_all(b"x").unwrap();
+            z.finish().unwrap().into_inner()
+        };
+        for bad in [".git/config", "sub/.git/hooks/post-checkout", ".vscode/tasks.json", ".envrc", "hlock-policy.toml", ".GIT/HEAD"] {
+            let out = d.join("out");
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).unwrap();
+            let e = unpack(&zipped(bad), &out).unwrap_err().to_string();
+            assert!(e.contains("dangerous path"), "{bad}: {e}");
+        }
+        // tar.gz with PAX size override uses entry.size() rather than header().size() (0)
+        let bytes = crate::evals_archive::pax_sized_tarball(&[("apm.yml", b"name: x\nversion: 1.0\n")], ".apm/big.txt", &vec![b'a'; 1024]);
+        let out = d.join("pax");
+        std::fs::create_dir_all(&out).unwrap();
+        let got = unpack(&bytes, &out).unwrap();
+        assert_eq!(got, ["apm.yml", ".apm/big.txt"]);
+        assert_eq!(std::fs::read(out.join(".apm/big.txt")).unwrap().len(), 1024);
         let _ = std::fs::remove_dir_all(&d);
     }
 

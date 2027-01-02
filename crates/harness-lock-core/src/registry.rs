@@ -31,6 +31,8 @@ pub const MAX_ARCHIVE: usize = 4 << 20;
 pub const MAX_ENTRIES: usize = 500;
 /// The most an archive may unpack to.
 const MAX_UNPACKED: u64 = 64 << 20;
+/// The most decompressed bytes an archive's gzip stream may yield (file data + tar headers).
+const MAX_DECOMPRESSED_BYTES: u64 = MAX_UNPACKED + (MAX_ENTRIES as u64) * 4096;
 /// The environment variable holding a token for CI.
 pub const TOKEN_ENV: &str = "HLOCK_REGISTRY_TOKEN";
 /// The environment variable naming the registry.
@@ -54,6 +56,57 @@ pub fn credentials_path() -> PathBuf {
     pull::home_dir().join("credentials.toml")
 }
 
+/// Parse `host[:port]` from a URL authority, handling bracketed IPv6 hosts (`[::1]`, `[::1]:8080`).
+pub(crate) fn parse_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let host = &authority[..=close + 1];
+        let rest = &after_open[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    Some((authority, None))
+}
+
+/// The `(scheme, lowercased host, port)` origin of an `http(s)` URL.
+fn origin_of(url: &str) -> Option<(String, String, u16)> {
+    let u = url.trim();
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let authority = rest.split('/').next()?;
+    let (host, port) = parse_host_port(authority)?;
+    Some((scheme, host.to_ascii_lowercase(), port.unwrap_or(default_port)))
+}
+
+fn env_token_matches(url: &str, configured: Option<&str>) -> bool {
+    let Some(expected) = configured.and_then(origin_of) else {
+        return false;
+    };
+    origin_of(url).is_some_and(|got| got == expected)
+}
+
 /// A registry URL as hlock keeps it: `http(s)://host[/path]` without a trailing `/`.
 /// Plain `http` is accepted only for loopback hosts, since a token is sent with requests.
 pub fn normalize_url(url: &str) -> Result<String> {
@@ -64,8 +117,8 @@ pub fn normalize_url(url: &str) -> Result<String> {
     if host.is_empty() || host.contains('@') || rest.contains("//") || u.chars().any(|c| c.is_whitespace() || c.is_control()) || u.contains(['?', '#']) {
         return Err(err(format!("{u:?} isn't a registry URL")));
     }
-    let hostname = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    if u.starts_with("http://") && !matches!(hostname, "localhost" | "127.0.0.1" | "[::1]") {
+    let (hostname, _) = parse_host_port(host).ok_or_else(|| err(format!("{u:?} isn't a registry URL")))?;
+    if u.starts_with("http://") && !matches!(hostname.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]") {
         return Err(err(format!("{u:?} uses plain http; a registry needs https (http is allowed only for localhost)")));
     }
     Ok(u.to_string())
@@ -120,9 +173,14 @@ pub fn keychain_name(url: &str) -> String {
 }
 
 /// A registry's token and where it came from (`environment`, `keychain`, `credentials file`).
+/// `HLOCK_REGISTRY_TOKEN` is attached only when `url` matches the configured registry's
+/// origin (`HLOCK_REGISTRY` or `~/.hlock/config.toml`), never arbitrary third-party URLs.
 pub fn token_for(url: &str) -> Option<(String, &'static str)> {
     if let Some(t) = std::env::var(TOKEN_ENV).ok().filter(|t| !t.trim().is_empty()) {
-        return Some((t.trim().to_string(), "environment"));
+        let configured = std::env::var(URL_ENV).ok().filter(|v| !v.trim().is_empty()).or_else(configured_url);
+        if env_token_matches(url, configured.as_deref()) {
+            return Some((t.trim().to_string(), "environment"));
+        }
     }
     let ctx = crate::profiles::Ctx::from_process();
     if let Some(t) = crate::secrets::keychain_get(&keychain_name(url), &ctx) {
@@ -162,20 +220,15 @@ fn save_file_token(p: &Path, url: &str, token: &str) -> Result<()> {
     let mut entry = toml_edit::Table::new();
     entry["token"] = toml_edit::value(token);
     doc["registries"][url] = toml_edit::Item::Table(entry);
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d).map_err(|e| crate::error::io_at(d, e))?;
-    }
-    // created owner-only before the token is written into it
-    std::fs::write(&p, "").map_err(|e| crate::error::io_at(&p, e))?;
-    crate::secrets::restrict(&p)?;
-    std::fs::write(&p, doc.to_string()).map_err(|e| crate::error::io_at(&p, e))
+    // atomic temp write with 0600 mode from the start, then rename
+    crate::fsutil::write_private(&p, doc.to_string()).map_err(|e| crate::error::at(&p, e))
 }
 
 fn remove_file_token(p: &Path, url: &str) -> Result<bool> {
     let mut doc = read_toml(p);
     let removed = doc.get_mut("registries").and_then(|r| r.as_table_like_mut()).and_then(|r| r.remove(url)).is_some();
     if removed {
-        std::fs::write(p, doc.to_string()).map_err(|e| crate::error::io_at(p, e))?;
+        crate::fsutil::write_private(p, doc.to_string()).map_err(|e| crate::error::at(p, e))?;
     }
     Ok(removed)
 }
@@ -325,8 +378,11 @@ fn enc(s: &str) -> String {
 
 impl Client {
     pub fn new(url: &str, token: Option<String>) -> Client {
+        // disallow HTTPS -> HTTP downgrade redirects for https:// registries
+        let https_only = !url.trim_start().to_ascii_lowercase().starts_with("http://");
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(120)))
             .proxy(ureq::Proxy::try_from_env())
             .user_agent(format!("hlock/{}", env!("CARGO_PKG_VERSION")))
@@ -943,58 +999,71 @@ pub fn repo_name_of(url: &str) -> Option<String> {
 /// a plain file at an allowed path. `apm.yaml` is written as `apm.yml`. Returns the paths.
 pub fn unpack(bytes: &[u8], dest: &Path) -> Result<Vec<String>> {
     let bad = |why: String| err(format!("the archive is unsafe or invalid: {why}; nothing was written"));
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes).take(MAX_DECOMPRESSED_BYTES + 1));
     let mut out = Vec::new();
     let mut total = 0u64;
-    let entries = archive.entries().map_err(|e| bad(e.to_string()))?;
-    for (i, entry) in entries.enumerate() {
-        if i >= MAX_ENTRIES {
-            return Err(bad(format!("more than {MAX_ENTRIES} entries")));
-        }
-        let mut entry = entry.map_err(|e| bad(e.to_string()))?;
-        let raw = entry.path_bytes().into_owned();
-        let path = String::from_utf8(raw).map_err(|_| bad("a path that isn't UTF-8".into()))?;
-        let path = path.trim_start_matches("./").to_string();
-        match entry.header().entry_type() {
-            tar::EntryType::Directory => {
-                if !safe_rel(path.trim_end_matches('/')) {
-                    return Err(bad(format!("{path:?} is outside the archive")));
-                }
-                continue;
+    {
+        let entries = archive.entries().map_err(|e| bad(e.to_string()))?;
+        for (i, entry) in entries.enumerate() {
+            if i >= MAX_ENTRIES {
+                return Err(bad(format!("more than {MAX_ENTRIES} entries")));
             }
-            tar::EntryType::Regular | tar::EntryType::Continuous => {}
-            t => return Err(bad(format!("{path:?} is a {t:?}, not a regular file"))),
+            let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+            let raw = entry.path_bytes().into_owned();
+            let path = String::from_utf8(raw).map_err(|_| bad("a path that isn't UTF-8".into()))?;
+            let path = path.trim_start_matches("./").to_string();
+            match entry.header().entry_type() {
+                tar::EntryType::Directory => {
+                    if !safe_rel(path.trim_end_matches('/')) {
+                        return Err(bad(format!("{path:?} is outside the archive")));
+                    }
+                    continue;
+                }
+                tar::EntryType::Regular | tar::EntryType::Continuous => {}
+                t => return Err(bad(format!("{path:?} is a {t:?}, not a regular file"))),
+            }
+            if path.starts_with('/') || !safe_rel(&path) {
+                return Err(bad(format!("{path:?} is outside the archive")));
+            }
+            let path = if path == "apm.yaml" { "apm.yml".to_string() } else { path };
+            if !allowed_path(&path) {
+                return Err(bad(format!("{path:?} isn't a file a setup may contain")));
+            }
+            // the size the body is read with (a PAX `size` overrides the ustar one), which must be
+            // the header's, so the limit counts what's actually written
+            let size = entry.size();
+            if entry.header().size().ok() != Some(size) {
+                return Err(bad(format!("{path:?} has a size that differs from its header's")));
+            }
+            let remaining = MAX_UNPACKED.saturating_sub(total);
+            if size > remaining {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            let to = dest.join(&path);
+            crate::fsutil::check_within(&path, dest, &to)?;
+            let mut buf = Vec::new();
+            entry.by_ref().take(remaining.saturating_add(1)).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
+            let actual = buf.len() as u64;
+            if actual > remaining {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            if actual != size {
+                return Err(bad(format!("{path:?} isn't the size its header says")));
+            }
+            total = total.checked_add(actual).ok_or_else(|| bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)))?;
+            if total > MAX_UNPACKED {
+                return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
+            }
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| bad(format!("{path}: {e}")))?;
+            f.write_all(&buf).map_err(|e| crate::error::io_at(&to, e))?;
+            out.push(path);
         }
-        if path.starts_with('/') || !safe_rel(&path) {
-            return Err(bad(format!("{path:?} is outside the archive")));
-        }
-        let path = if path == "apm.yaml" { "apm.yml".to_string() } else { path };
-        if !allowed_path(&path) {
-            return Err(bad(format!("{path:?} isn't a file a setup may contain")));
-        }
-        // the size the body is read with (a PAX `size` overrides the ustar one), which must be
-        // the header's, so the limit counts what's actually written
-        let size = entry.size();
-        if entry.header().size().ok() != Some(size) {
-            return Err(bad(format!("{path:?} has a size that differs from its header's")));
-        }
-        total += size;
-        if total > MAX_UNPACKED {
-            return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
-        }
-        let to = dest.join(&path);
-        crate::fsutil::check_within(&path, dest, &to)?;
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| crate::error::io_at(parent, e))?;
-        }
-        let mut buf = Vec::new();
-        entry.by_ref().take(size + 1).read_to_end(&mut buf).map_err(|e| bad(e.to_string()))?;
-        if buf.len() as u64 != size {
-            return Err(bad(format!("{path:?} isn't the size its header says")));
-        }
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&to).map_err(|e| bad(format!("{path}: {e}")))?;
-        f.write_all(&buf).map_err(|e| crate::error::io_at(&to, e))?;
-        out.push(path);
+    }
+    if archive.into_inner().limit() == 0 {
+        return Err(bad(format!("it unpacks to more than {} MiB", MAX_UNPACKED >> 20)));
     }
     if !out.iter().any(|p| setup_path(p)) {
         return Err(bad(format!("it has none of {}, or harness files under .hlock/", SETUP_FILES.join(", "))));
@@ -1179,7 +1248,7 @@ fn stale_evidence(dir: &Path, packed: &Packed) -> Vec<String> {
         .filter_map(|p| {
             let l = Lockfile::load(&dir.join(p)).ok()?;
             let recorded = l.evidence.eval_pack_digest.clone().filter(|d| !d.is_empty())?;
-            (recorded != now).then(|| format!("{p}'s evidence was measured on other eval packs than these (eval-pack-digest {}…); re-run `hlock resolve` to refresh it", &recorded[..recorded.len().min(19)]))
+            (recorded != now).then(|| format!("{p}'s evidence was measured on other eval packs than these (eval-pack-digest {}…); re-run `hlock resolve` to refresh it", crate::fsutil::prefix_chars(&recorded, 19)))
         })
         .collect()
 }
@@ -1293,15 +1362,20 @@ pub fn pull(url_flag: Option<&str>, spec: &str, dest: Dest<'_>, force: bool, all
         if !pull::is_source(&git) {
             git = format!("{source}:{git}");
         }
+        if pull::is_local_git_spec(&git) {
+            return Err(err(format!("{} points to a local git source; refusing it from a remote registry", r.package())));
+        }
         let src = pull::parse(&git)?;
         if let Some(p) = &r.path {
             // PATH is inside the package, which may itself be a directory of its repository
             git = pull::with_path(&src, &pull::in_dir(src.path.as_deref().unwrap_or(""), p));
-            pull::parse(&git)?;
+            if pull::is_local_git_spec(&git) {
+                return Err(err(format!("{} points to a local git source; refusing it from a remote registry", r.package())));
+            }
         }
         let mut v = match dest {
-            Dest::Target(t) => serde_json::to_value(pull::pull_allowing(&git, t, force, allow_hidden)?)?,
-            Dest::Into(d) => serde_json::to_value(pull::pull_into(&git, d, force, allow_hidden)?)?,
+            Dest::Target(t) => serde_json::to_value(pull::pull_remote_allowing(&git, t, force, allow_hidden)?)?,
+            Dest::Into(d) => serde_json::to_value(pull::pull_remote_into(&git, d, force, allow_hidden)?)?,
         };
         v["registry"] = json!({ "url": url, "package": r.package(), "source": source });
         return Ok(v);
@@ -1514,11 +1588,24 @@ mod tests {
     fn urls() {
         assert_eq!(normalize_url("https://registry.example.com/").unwrap(), "https://registry.example.com");
         assert_eq!(normalize_url("http://127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080");
+        assert_eq!(normalize_url("http://[::1]").unwrap(), "http://[::1]");
+        assert_eq!(normalize_url("http://[::1]:8080").unwrap(), "http://[::1]:8080");
+        assert_eq!(normalize_url("https://[::1]:8443/sub/").unwrap(), "https://[::1]:8443/sub");
+        assert!(normalize_url("http://[2001:db8::1]:8080").is_err());
+        assert!(normalize_url("http://[::1").is_err());
         assert!(normalize_url("http://registry.example.com").is_err());
         assert!(normalize_url("ftp://x").is_err());
         assert!(normalize_url("https://user:pw@x.com").is_err());
         assert_eq!(keychain_name("https://registry.example.com:8443"), "HLOCK_SECRET_REGISTRY_REGISTRY_EXAMPLE_COM_8443");
         assert_eq!(slug("My Setup!"), "my-setup");
+        // env token origin matching
+        assert!(env_token_matches("https://registry.example.com/sub", Some("https://registry.example.com")));
+        assert!(env_token_matches("https://registry.example.com:443", Some("https://registry.example.com")));
+        assert!(env_token_matches("http://[::1]:8080/a", Some("http://[::1]:8080")));
+        assert!(!env_token_matches("https://evil.example.com", Some("https://registry.example.com")));
+        assert!(!env_token_matches("http://registry.example.com", Some("https://registry.example.com")));
+        assert!(!env_token_matches("https://registry.example.com:8443", Some("https://registry.example.com")));
+        assert!(!env_token_matches("https://registry.example.com", None));
     }
 
     #[test]
@@ -1664,6 +1751,19 @@ mod tests {
         save_url_in(&config, a).unwrap();
         assert_eq!(url_in(&config).as_deref(), Some(a));
         assert!(std::fs::read_to_string(&config).unwrap().starts_with("# mine\n[other]\nx = 1"), "the rest of the file is kept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stale_evidence_handles_multibyte_utf8_digests() {
+        let d = tmp("utf8-evidence");
+        std::fs::write(d.join("harness.toml"), "[project]\nname = \"x\"\n").unwrap();
+        let lock = format!("{LOCK}\n[evidence]\neval-pack-digest = \"éééééééééééééééééééé\"\n");
+        std::fs::write(d.join("harness.lock"), lock).unwrap();
+        let packed = pack(&d).unwrap();
+        let warnings = stale_evidence(&d, &packed);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ééééééééééééééééééé…"), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
