@@ -908,7 +908,8 @@ mod tests {
                         }
                         _ => r#"{}"#.to_string(),
                     };
-                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes());
+                    let _ = s.flush();
                 }
             });
             base
